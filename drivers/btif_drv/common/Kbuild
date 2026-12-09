@@ -1,0 +1,3 @@
+ccflags-y += -I$(src)/inc -I$(src)/plat_inc -DBTIF_DBG_SUPPORT=0 -Wno-unused-variable -Wno-unused-function
+obj-m := btif_drv.o
+btif_drv-objs := mtk_btif.o mtk_btif_exp.o btif_dma_plat.o btif_plat.o

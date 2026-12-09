@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+/*
+ * Device Tree for Xiaomi Redmi Note 14 5G (beryl)
+ * SoC: MediaTek MT6855 (Dimensity 7025-Ultra)
+ *
+ * v2 early-boot DTS:
+ *  - No earlycon / stdout-path / uart0 (MT6855 LK gates UART0 clocks; touching
+ *    0x11001000 early causes a synchronous SError before ramoops initializes).
+ *  - Node named /memory (matches stock DTB path expected by MediaTek LK).
+ *  - Ramoops at 0x48090000 (0xe0000) driven by exact stock cmdline params
+ *    (pmsg_size=0x80000, console_size=0x40000) so offsets match GKI 6.12 1:1.
+ *  - Verified live SimpleFB at 0xfe0c0000 (0x01df0000, 1080x2400, a8r8g8b8).
+ */
+
+/dts-v1/;
+
+#include "mt6855.dtsi"
+
+/ {
+	model = "Xiaomi Redmi Note 14 5G (beryl)";
+	compatible = "xiaomi,beryl", "mediatek,mt6855", "mediatek,MT6855";
+
+	chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		bootargs = "console=tty0 clk_ignore_unused pd_ignore_unused ignore_loglevel ramoops.mem_address=0x48090000 ramoops.mem_size=0xe0000 ramoops.pmsg_size=0x80000 ramoops.console_size=0x40000";
+
+		/*
+		 * Verified from live /sys/firmware/devicetree/base/chosen/atag,videolfb:
+		 * fb_base = 0xfe0c0000, fb_size = 0x01df0000
+		 * Panel: 1080x2400 FHD+ AMOLED (dsi_panel_o17_38_0c_0a_fhdp_vdo_lcm_drv)
+		 */
+		framebuffer0: framebuffer@fe0c0000 {
+			compatible = "simple-framebuffer";
+			reg = <0x0 0xfe0c0000 0x0 0x01f30000>;
+			width = <1080>;
+			height = <2400>;
+			stride = <4352>;
+			format = "a8r8g8b8";
+			status = "okay";
+		};
+	};
+
+	/*
+	 * Named /memory (matching stock DTB) so MediaTek LK's fdt_path_offset("/memory")
+	 * patches the actual installed DRAM size (6GB / 8GB / 12GB) cleanly at boot.
+	 */
+	memory {
+		device_type = "memory";
+		reg = <0x0 0x40000000 0x0 0x40000000>;
+	};
+
+	/*
+	 * Note: Do NOT add static reserved-memory nodes for 0x48090000 (ramoops)
+	 * or 0xfe0c0000 (framebuffer) — MediaTek LK's mblock_fdt_append injects
+	 * them at boot, and static duplicates trigger kernel_dts_mblock_conflict_check!
+	 */
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+	};
+};
+
+&u2phy0 {
+	status = "okay";
+};
+
+&usb0 {
+	status = "okay";
+};

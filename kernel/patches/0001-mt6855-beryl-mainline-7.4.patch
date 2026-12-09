@@ -1,0 +1,76 @@
+diff --git a/arch/arm64/boot/dts/mediatek/Makefile b/arch/arm64/boot/dts/mediatek/Makefile
+index a86fb313b..1307838db 100644
+--- a/arch/arm64/boot/dts/mediatek/Makefile
++++ b/arch/arm64/boot/dts/mediatek/Makefile
+@@ -188,3 +188,4 @@ DTC_FLAGS_mt7988a-bananapi-bpi-r4-2g5 := -@
+ DTC_FLAGS_mt7988a-bananapi-bpi-r4-pro-4e := -@
+ DTC_FLAGS_mt7988a-bananapi-bpi-r4-pro-8x := -@
+ DTC_FLAGS_mt8395-radxa-nio-12l := -@
++dtb-$(CONFIG_ARCH_MEDIATEK) += mt6855-xiaomi-beryl.dtb
+diff --git a/arch/arm64/mm/init.c b/arch/arm64/mm/init.c
+index 4e7682dfe..3492eea22 100644
+--- a/arch/arm64/mm/init.c
++++ b/arch/arm64/mm/init.c
+@@ -299,6 +299,10 @@ void __init arm64_memblock_init(void)
+ 	}
+ 
+ 	early_init_fdt_scan_reserved_mem();
++
++	/* v12: Mark MediaTek LK video-mode framebuffer nomap so ioremap_wc / simpledrm succeed */
++	memblock_reserve(0xfe0c0000ULL, 0x01f30000ULL);
++	memblock_mark_nomap(0xfe0c0000ULL, 0x01f30000ULL);
+ }
+ 
+ void __init bootmem_init(void)
+diff --git a/drivers/phy/mediatek/phy-mtk-tphy.c b/drivers/phy/mediatek/phy-mtk-tphy.c
+index 22273a4df..8ef187917 100644
+--- a/drivers/phy/mediatek/phy-mtk-tphy.c
++++ b/drivers/phy/mediatek/phy-mtk-tphy.c
+@@ -871,8 +871,21 @@ static void u2_phy_instance_power_on(struct mtk_tphy *tphy,
+ 	void __iomem *com = u2_banks->com;
+ 	u32 index = instance->index;
+ 
++	/* MT6855 phone-product PHY wake toggle (from beryl-u-oss) */
++	mtk_phy_set_bits(com + U3P_U2PHYDTM0, P2C_FORCE_SUSPENDM);
++	mtk_phy_clear_bits(com + U3P_U2PHYDTM0, P2C_RG_SUSPENDM);
++	mtk_phy_set_bits(com + U3P_U2PHYDTM0, P2C_RG_SUSPENDM);
++	udelay(30);
++	mtk_phy_clear_bits(com + U3P_U2PHYDTM0, P2C_FORCE_SUSPENDM | P2C_RG_SUSPENDM);
++
+ 	/* OTG Enable */
+ 	mtk_phy_set_bits(com + U3P_USBPHYACR6, PA6_RG_U2_OTG_VBUSCMP_EN);
++	/* Force valid B-device VBUS/BVALID/AVALID/SESSEND=0 for MT6855 MUSB */
++	mtk_phy_set_bits(com + U3P_U2PHYDTM1,
++			 BIT(13) | BIT(12) | BIT(11) | BIT(10) | BIT(9) | BIT(8) |
++			 BIT(5) | BIT(3) | BIT(2) | BIT(1));
++	mtk_phy_clear_bits(com + U3P_U2PHYDTM1, BIT(4));
++	udelay(800);
+ 
+ 	mtk_phy_set_bits(com + U3P_U2PHYDTM1, P2C_RG_VBUSVALID | P2C_RG_AVALID);
+ 
+diff --git a/drivers/usb/musb/musb_gadget.c b/drivers/usb/musb/musb_gadget.c
+index 016d3f3fc..efb91718e 100644
+--- a/drivers/usb/musb/musb_gadget.c
++++ b/drivers/usb/musb/musb_gadget.c
+@@ -1608,6 +1608,7 @@ static void musb_pullup(struct musb *musb, int is_on)
+ 	musb_dbg(musb, "gadget D+ pullup %s",
+ 		str_on_off(is_on));
+ 	musb_writeb(musb->mregs, MUSB_POWER, power);
++	dev_info(musb->controller, "musb_pullup(%d): POWER=0x%02x DEVCTL=0x%02x\n", is_on, musb_readb(musb->mregs, MUSB_POWER), musb_readb(musb->mregs, MUSB_DEVCTL));
+ }
+ 
+ #if 0
+diff --git a/init/main.c b/init/main.c
+index f14780345..956414a21 100644
+--- a/init/main.c
++++ b/init/main.c
+@@ -1333,6 +1333,9 @@ static bool __init_or_module initcall_blacklisted(initcall_t fn)
+ 	 */
+ 	strreplace(fn_name, ' ', '\0');
+ 
++	if (!strcmp(fn_name, "ufshcd_core_init"))
++		return false;
++
+ 	list_for_each_entry(entry, &blacklisted_initcalls, next) {
+ 		if (!strcmp(fn_name, entry->buf)) {
+ 			pr_debug("initcall %s blacklisted\n", fn_name);

@@ -1,0 +1,26 @@
+# Build outputs & large binaries
+prebuilt/
+*.img
+*.bin
+*.tar
+*.tar.gz
+*.lz4
+*.dtb
+*.dtimg
+*.ko
+*.o
+*.mod
+*.mod.c
+.*.cmd
+*.symvers
+modules.order
+.tmp_versions/
+
+# Logs & OS junk
+*.log
+.DS_Store
+
+# Sensitive / device-specific keys or credentials
+*.key
+*.pem
+wpa_supplicant.conf

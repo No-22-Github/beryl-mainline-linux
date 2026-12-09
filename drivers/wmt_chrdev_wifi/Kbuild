@@ -1,0 +1,14 @@
+KBUILD_EXTRA_SYMBOLS := /work/out/modules/btif_drv.symvers /work/out/modules/mtk_wifi_shim.symvers /work/out/modules/wmt_drv.symvers
+
+ccflags-y += -I/work/wifi_port/compat_inc
+ccflags-y += -I/work/wifi_port/wmt_drv/common_main/include
+ccflags-y += -I/work/wifi_port/wmt_drv/common_main/linux/include
+ccflags-y += -I/work/wifi_port/wmt_drv/common_main/platform/include
+ccflags-y += -I/work/wifi_port/wmt_drv/common_main/core/include
+ccflags-y += -I$(src)
+ccflags-y += -DWMT_CREATE_NODE_DYNAMIC=1 -DCREATE_NODE_DYNAMIC=1 -DCONFIG_MTK_WCN_ARM64
+ccflags-y += -DCFG_SUPPORT_CONNAC1X=1 -DMTK_WCN_WMT_STP_EXP_SYMBOL_ABSTRACT -DWMT_IDC_SUPPORT=0
+ccflags-y += -Wno-unused-variable -Wno-unused-function -Wno-missing-prototypes -Wno-format
+
+obj-m := wmt_chrdev_wifi.o
+wmt_chrdev_wifi-objs := wmt_cdev_wifi.o
