@@ -156,6 +156,7 @@ UFS/DRAM/PMIC/CONNSYS 的 gate 关错会死机；WiFi 初始化会直接写 SPMI
 
 ## 相关文档
 
+- `docs/TECH_DEBT.md` — 邪门方案/技术债清单（改代码前先看）
 - `docs/SYSTEMD_DOCKER.md` — systemd / NetworkManager / Docker / RTC 配置
 - `docs/PORTING_NOTES.md` — 寄存器、地址、LK 备注
 - `docs/WIFI_L1_PROGRESS.md` — Wi-Fi 移植细节

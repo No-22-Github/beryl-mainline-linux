@@ -31,6 +31,7 @@ Runs pure native ARM64 Linux directly on bare metal with **zero Android userspac
 
 ```text
 .
+├── AGENTS.md                                    # guide for coding agents / new developers
 ├── kernel/
 │   ├── UPSTREAM_BASE.txt                        # Upstream Linux 7.4.0-rc6 base commit
 │   ├── patches/
@@ -62,6 +63,7 @@ Runs pure native ARM64 Linux directly on bare metal with **zero Android userspac
 │       └── usr/local/                           # beryl-usb-gadget, beryl-resize, beryl-console, reboot-fastboot
 ├── docker/Dockerfile.kbuild                     # ARM64 kernel & module build environment
 ├── scripts/
+│   ├── prepare_kernel_tree.sh                   # upstream base + patches + DTS into the Docker volume
 │   ├── build_kernel.sh                          # kernel Image + DTB + boot-mainline.img
 │   ├── build_initramfs.sh                       # init_boot-linux.img (busybox initramfs)
 │   ├── build_wifi_modules.sh                    # builds the 5 CONNAC/WMT modules (docker kbuild)
@@ -74,6 +76,7 @@ Runs pure native ARM64 Linux directly on bare metal with **zero Android userspac
 ├── docs/PORTING_NOTES.md                        # Hardware addresses, LK notes, and bringup log
 ├── docs/SYSTEMD_DOCKER.md                       # systemd / NetworkManager / Docker / RTC notes
 ├── docs/ROADMAP.md                              # hardware/function matrix + priorities + clock estimate
+├── docs/TECH_DEBT.md                            # hacks/tech-debt list + exit criteria (read before hacking)
 └── prebuilt/                                    # Local prebuilt images & .ko modules (gitignored)
 ```
 
@@ -94,6 +97,7 @@ Runs pure native ARM64 Linux directly on bare metal with **zero Android userspac
 ## Build (Docker)
 
 ```bash
+scripts/prepare_kernel_tree.sh   # once per volume: base + patches + DTS
 scripts/build_kernel.sh          # Image + DTB -> prebuilt/, packs boot-mainline.img
 scripts/build_initramfs.sh       # busybox initramfs -> prebuilt/init_boot-linux.img
 scripts/build_wifi_modules.sh    # CONNAC/WMT stack -> prebuilt/modules

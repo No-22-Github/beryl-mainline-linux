@@ -30,10 +30,25 @@ echo "== building kernel Image + DTB (jobs=$JOBS) =="
 docker run --rm \
     -v "$KDIR_VOL":/src \
     -v "$REPO/kernel/configs/mt6855_beryl_defconfig":/config:ro \
+    -v "$REPO/kernel/patches":/patches:ro \
     -e "JOBS=$JOBS" \
     "$IMAGE" bash -c '
 set -euo pipefail
 cd /src/linux
+
+# The tree must have been prepared by scripts/prepare_kernel_tree.sh.
+for p in /patches/*.patch; do
+    if ! git apply --reverse --check "$p" >/dev/null 2>&1; then
+        echo "ERROR: $(basename "$p") is not applied to /src/linux" >&2
+        echo "       run scripts/prepare_kernel_tree.sh first" >&2
+        exit 1
+    fi
+done
+[ -f arch/arm64/boot/dts/mediatek/mt6855-xiaomi-beryl.dts ] || {
+    echo "ERROR: beryl DTS missing; run scripts/prepare_kernel_tree.sh" >&2
+    exit 1
+}
+
 install -m644 /config .config
 make olddefconfig
 make -j"$JOBS" Image dtbs
