@@ -631,7 +631,20 @@ uint32_t wlanDownloadEMISection(struct ADAPTER *prAdapter,
 	uint8_t *pucStartPtr,
 	uint32_t u4Len)
 {
-	emi_mem_write(prAdapter->chip_info, u4DestAddr, pucStartPtr, u4Len);
+	int32_t i4Ret;
+
+	i4Ret = emi_mem_write(prAdapter->chip_info, u4DestAddr,
+			      pucStartPtr, u4Len);
+	if (i4Ret) {
+		/* This used to be ignored and the chip was started with an
+		 * partially loaded RAM code image, which ends in a WiFi MCU
+		 * exception. Fail the download instead. */
+		DBGLOG(INIT, ERROR,
+		       "EMI section download failed: addr 0x%08x len 0x%x ret %d\n",
+		       u4DestAddr, u4Len, i4Ret);
+		return WLAN_STATUS_FAILURE;
+	}
+
 	return WLAN_STATUS_SUCCESS;
 }
 

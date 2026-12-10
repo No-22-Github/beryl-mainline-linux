@@ -698,10 +698,12 @@ INT32 wmt_core_init_script_retry(struct init_script *script, INT32 count, INT32 
 	do {
 		err = 0;
 		for (i = 0; i < count; i++) {
-			WMT_DBG_FUNC("WMT-CORE: init_script operation %s start\n", script[i].str);
+			WMT_INFO_FUNC("WMT-CORE: init_script [%d/%d] %s\n", i, count, script[i].str);
 			/* CMD */
 			/* iRet = (*kal_stp_tx)(script[i].cmd, script[i].cmdSz, &u4Res); */
 			iRet = wmt_core_tx(script[i].cmd, script[i].cmdSz, &u4Res, MTK_WCN_BOOL_FALSE);
+			WMT_INFO_FUNC("WMT-CORE: init_script [%d/%d] %s tx done (iRet=%d)\n",
+				      i, count, script[i].str, iRet);
 			if (iRet || (u4Res != script[i].cmdSz)) {
 				WMT_ERR_FUNC("WMT-CORE: write (%s) iRet(%d) cmd len err(%d, %d)\n",
 					     script[i].str, iRet, u4Res, script[i].cmdSz);
@@ -713,6 +715,8 @@ INT32 wmt_core_init_script_retry(struct init_script *script, INT32 count, INT32 
 
 			osal_memset(evtBuf, 0, sizeof(evtBuf));
 			iRet = wmt_core_rx(evtBuf, script[i].evtSz, &u4Res);
+			WMT_INFO_FUNC("WMT-CORE: init_script [%d/%d] %s rx done (iRet=%d)\n",
+				      i, count, script[i].str, iRet);
 			if (iRet || (u4Res != script[i].evtSz)) {
 				WMT_ERR_FUNC("WMT-CORE: read (%s) iRet(%d) evt len err(rx:%d, exp:%d)\n",
 					     script[i].str, iRet, u4Res, script[i].evtSz);
@@ -796,6 +800,21 @@ static INT32 wmt_core_stp_init(VOID)
 	pWmtGenConf = wmt_conf_get_cfg();
 	if (pWmtGenConf == NULL)
 		WMT_ERR_FUNC("WMT-CORE: wmt_conf_get_cfg return NULL!!\n");
+	if (!(pctx->wmtInfoBit & WMT_OP_HIF_BIT)) {
+		/*
+		 * On Android the launcher primes this with
+		 * WMT_IOCTL_SET_STP_MODE before any power-on.  Mainline has no
+		 * launcher, so install the BTIF HIF configuration right here.
+		 * low nibble 3 = STP_BTIF_FULL (wmt_dev.h), high nibble 2 =
+		 * WMT_FM_COMM (wmt_core.h); wmt_lib_set_hif() rejects anything else.
+		 */
+		if (wmt_lib_set_hif(0x23) == 0) {
+			osal_memcpy(&pctx->wmtHifConf, wmt_lib_get_hif(),
+				    osal_sizeof(pctx->wmtHifConf));
+			pctx->wmtInfoBit |= WMT_OP_HIF_BIT;
+			WMT_INFO_FUNC("WMT-CORE: default BTIF HIF info installed\n");
+		}
+	}
 	if (!(pctx->wmtInfoBit & WMT_OP_HIF_BIT)) {
 		WMT_ERR_FUNC("WMT-CORE: no hif info!\n");
 		osal_assert(0);

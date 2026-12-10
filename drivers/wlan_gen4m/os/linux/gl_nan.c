@@ -760,7 +760,7 @@ glRegisterNAN(struct GLUE_INFO *prGlueInfo, const char *prDevName)
 
 	/* change to local administrated address */
 	rRandMacAddr[0] ^= (eRole + 1) << 3;
-	kalMemCopy(prNanDev->dev_addr, rRandMacAddr, ETH_ALEN);
+	dev_addr_set(prNanDev, rRandMacAddr);
 	kalMemCopy(prNanDev->perm_addr, prNanDev->dev_addr, ETH_ALEN);
 
 	if (glSetupNAN(prGlueInfo, prNanWdev, prNanDev, eRole) != 0) {

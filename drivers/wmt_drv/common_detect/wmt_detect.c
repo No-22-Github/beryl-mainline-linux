@@ -300,6 +300,62 @@ static struct platform_driver wmt_detect_driver = {
 #endif
 
 /*module_platform_driver(wmt_detect_driver);*/
+
+/*
+ * Mainline port: bring WMT up from the kernel instead of from Android
+ * userspace.
+ *
+ * The vendor stack expects /vendor/bin/wmt_loader to issue these ioctls on
+ * /dev/wmtdetect:
+ *   COMBO_IOCTL_CONNSYS_SOC_HW_INIT -> mtk_wcn_consys_hw_init()
+ *                                      (registers the CONNSYS platform
+ *                                       driver, waits for probe, publishes
+ *                                       gConEmiPhyBase/gConEmiSize)
+ *   COMBO_IOCTL_GET_SOC_CHIP_ID     -> wmt_plat_get_soc_chipid()
+ *   COMBO_IOCTL_SET_CHIP_ID         -> mtk_wcn_wmt_set_chipid()
+ *                                      + wmt_detect_set_chip_type()
+ *   COMBO_IOCTL_DO_MODULE_INIT      -> mtk_wcn_common_drv_init()
+ *                                      (WMT_init -> wmt_lib_init, creates
+ *                                       /dev/stpwmt and the wmtd threads)
+ *
+ * Without the last step the whole control plane is dead ("wmt_lib_get_op:
+ * queue is NULL") and the WiFi driver cannot power the chip.  Doing the
+ * sequence here makes the module stack self-contained: no wmt_loader, no
+ * wmt_launcher, no Android binaries.  /dev/wmtdetect is still registered so
+ * an external loader keeps working (and can act as a fallback).
+ */
+static int wmt_auto_init = 1;
+module_param(wmt_auto_init, int, 0444);
+MODULE_PARM_DESC(wmt_auto_init, "initialise WMT/EMI from module load (default 1)");
+
+static int wmt_detect_kernel_init(void)
+{
+	UINT32 chipid;
+	INT32 ret;
+
+	ret = wmt_plat_consys_hw_init();
+	if (ret) {
+		WMT_DETECT_PR_ERR("kernel init: consys hw init failed(%d)\n", ret);
+		return ret;
+	}
+
+	chipid = wmt_plat_get_soc_chipid();
+	WMT_DETECT_PR_INFO("kernel init: soc chipid: 0x%x\n", chipid);
+	if (chipid && chipid != 0xffffffff) {
+		mtk_wcn_wmt_set_chipid(chipid);
+		wmt_detect_set_chip_type(chipid);
+	}
+
+	ret = mtk_wcn_common_drv_init();
+	if (ret) {
+		WMT_DETECT_PR_ERR("kernel init: common drv init failed(%d)\n", ret);
+		return ret;
+	}
+
+	WMT_DETECT_PR_INFO("kernel init: WMT ready (EMI window published)\n");
+	return 0;
+}
+
 static int wmt_detect_driver_init(void)
 {
 	dev_t devID = MKDEV(gWmtDetectMajor, 0);
@@ -343,6 +399,13 @@ static int wmt_detect_driver_init(void)
 	}
 
 	WMT_DETECT_PR_INFO("driver(major %d) installed success\n", gWmtDetectMajor);
+
+	if (wmt_auto_init) {
+		ret = wmt_detect_kernel_init();
+		if (ret)
+			WMT_DETECT_PR_ERR("kernel init failed(%d), WMT stays uninitialised\n",
+					  ret);
+	}
 
 	return 0;
 

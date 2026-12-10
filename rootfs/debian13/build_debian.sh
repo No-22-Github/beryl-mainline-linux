@@ -71,133 +71,43 @@ trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
 docker export "$CID" > "$OUT/debian-base.tar"
 docker rm -f "$CID" >/dev/null 2>&1 || true
 
-cat << 'INIT_EOF' > "$BASE/debian-init"
-#!/bin/sh
-export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-
-mount -t proc proc /proc
-mount -t sysfs sysfs /sys
-mount -t tmpfs -o mode=0755 tmpfs /dev
-mkdir -p /dev/pts /dev/shm /run /run/sshd /tmp
-mount -t devpts devpts /dev/pts
-mount -t tmpfs tmpfs /dev/shm
-mount -t tmpfs tmpfs /run
-mkdir -p /run/sshd
-mount -t tmpfs tmpfs /tmp
-mount -t configfs configfs /sys/kernel/config 2>/dev/null || true
-
-mknod -m 666 /dev/null c 1 3 2>/dev/null || true
-mknod -m 666 /dev/zero c 1 5 2>/dev/null || true
-mknod -m 600 /dev/console c 5 1 2>/dev/null || true
-mknod -m 666 /dev/tty c 5 0 2>/dev/null || true
-mknod -m 666 /dev/tty0 c 4 0 2>/dev/null || true
-mknod -m 666 /dev/ptmx c 5 2 2>/dev/null || true
-mknod -m 666 /dev/urandom c 1 9 2>/dev/null || true
-mknod -m 666 /dev/random c 1 8 2>/dev/null || true
-
-exec </dev/null >/var/log/debian-init.log 2>&1
-KVER=$(uname -r)
-echo "=== Debian 13 (Trixie) ARM64 on Redmi Note 14 5G ($KVER) ==="
-hostname -F /etc/hostname
-
-# Populate /dev using busybox mdev
-busybox mdev -s
-busybox mdev -d 2>/dev/null || true
-
-# Online-expand ext4 userdata to full 107.2 GB on first boot
-if [ ! -f /var/lib/beryl-resized ]; then
-    for dev in /dev/sdc73; do
-        if [ -b "$dev" ]; then
-            resize2fs "$dev" && touch /var/lib/beryl-resized
-        fi
-    done
-fi
-
-# Save per-kernel boot logs
-dmesg > "/var/log/dmesg-$KVER.log" 2>/dev/null || true
-cp /var/log/initramfs.log "/var/log/initramfs-$KVER.log" 2>/dev/null || true
-
-# Kick hardware watchdog
-for wd in /dev/watchdog /dev/watchdog0; do
-    if [ -c "$wd" ]; then
-        busybox watchdog -t 10 -T 60 "$wd" 2>/dev/null || true
-        break
-    fi
-done
-
-# Bring up loopback + USB CDC-ECM network
-ip link set lo up
-ip link set usb0 up 2>/dev/null || true
-ip addr replace 172.16.42.1/24 dev usb0 2>/dev/null || true
-
-# Start DHCP server on usb0 + OpenSSH server + busybox telnetd fallback
-touch /var/lib/misc/udhcpd.leases
-udhcpd /etc/udhcpd.conf 2>/dev/null || true
-chmod 755 /run/sshd
-/usr/sbin/sshd -D -e >/var/log/sshd.log 2>&1 &
-busybox telnetd -l /bin/bash -p 23 2>/dev/null || true
-sleep 1
-
-# Bring up Wi-Fi on 6.12 GKI; show live Debian dashboard on Mainline 7.4
-case "$KVER" in
-    6.12*)
-        if [ -x /usr/local/bin/wifi-up.sh ]; then
-            /usr/local/bin/wifi-up.sh >/var/log/wifi-up.log 2>&1 &
-        fi
-        ;;
-    *)
-        if [ -c /dev/tty0 ]; then
-            {
-                printf "\033[2J\033[H"
-                echo "========================================================"
-                echo "  Redmi Note 14 5G (MT6855) - Debian 13 + Mainline 7.4!"
-                echo "========================================================"
-                echo ""
-                fastfetch --pipe 2>/dev/null || uname -a
-                echo ""
-                echo "--- Network & Storage ---"
-                ip -br addr
-                df -h /
-                echo "--- SSH / Ports ---"
-                ss -tlnp 2>/dev/null | head -n 6
-                cat /var/log/sshd.log 2>/dev/null | tail -n 4
-            } > /dev/tty0 2>&1
-        fi
-        ;;
-esac
-
-if [ -w /sys/class/leds/lcd-backlight/brightness ]; then
-    echo 120 > /sys/class/leds/lcd-backlight/brightness 2>/dev/null || true
-fi
-
-sync
-
-# Keep PID 1 alive (and spawn shell on USB serial if present)
-while true; do
-    if [ -c /dev/ttyGS0 ]; then
-        setsid sh -c 'exec /bin/bash -l </dev/ttyGS0 >/dev/ttyGS0 2>&1'
-    fi
-    sleep 5
-done
-INIT_EOF
+# Install the repo's init script as PID 1 (it is generated/maintained as
+# rootfs/debian13/debian-init; /sbin/alpine-init is a symlink to it).
+cp "$(dirname "$0")/debian-init" "$BASE/debian-init"
 chmod 755 "$BASE/debian-init"
 
 # Build the ext4 userdata image inside Docker (so mke2fs -d preserves all Linux permissions/symlinks/device nodes!)
 docker run --rm --platform linux/arm64 \
     -v "$BASE:/work" \
+    -v "$(dirname "$0")/etc:/etc_overlay:ro" \
+    -v "$(dirname "$0")/../../prebuilt/firmware:/firmware_overlay:ro" \
     -v "/Users/no22/.gemini/antigravity/scratch/mt6855-mainline/out/modules:/wifi_mods:ro" \
     -e "SSH_PUBKEY=$SSH_PUBKEY" \
     mt6855-kbuild:bookworm bash -c '
 set -euo pipefail
-apt-get update -qq && apt-get install -y -qq e2fsprogs >/dev/null 2>&1 || true
+apt-get update -qq && apt-get install -y -qq e2fsprogs kmod >/dev/null 2>&1 || true
 rm -rf /tmp/rootfs
 mkdir -p /tmp/rootfs
 tar xf /work/out/debian-base.tar -C /tmp/rootfs
 # Overlay /vendor firmware, /lib/modules (6.12), wifi-up.sh, wpa_supplicant.conf
 tar xzf /work/beryl-vendor-overlay.tar.gz -C /tmp/rootfs
-# Pre-install all 5 Mainline 7.4.0-rc6 Wi-Fi modules
-mkdir -p /tmp/rootfs/lib/modules/7.4.0-rc6-mainline
-cp /wifi_mods/*.ko /tmp/rootfs/lib/modules/7.4.0-rc6-mainline/ 2>/dev/null || true
+# Pre-install the out-of-tree CONNAC modules into the layout modprobe expects
+# (/lib/modules/<vermagic>/extra) and let depmod build the dependency graph.
+KVER=$(strings /wifi_mods/wlan_drv_gen4m_6855.ko 2>/dev/null | sed -n "s/^vermagic=\(.*\) .*/\1/p" | head -1)
+[ -n "$KVER" ] || KVER=$(uname -r)
+echo "installing modules for kernel $KVER"
+mkdir -p "/tmp/rootfs/lib/modules/$KVER/extra"
+cp /wifi_mods/*.ko "/tmp/rootfs/lib/modules/$KVER/extra/" 2>/dev/null || true
+# standard module configuration for the WiFi stack
+install -D -m 644 /etc_overlay/modprobe.d/beryl-wifi.conf /tmp/rootfs/etc/modprobe.d/beryl-wifi.conf
+install -D -m 644 /etc_overlay/modules-load.d/beryl-wifi.conf /tmp/rootfs/etc/modules-load.d/beryl-wifi.conf
+# board NVRAM record (real MAC + RF calibration), extracted from stock nvram
+if [ -f /firmware_overlay/WIFI_NVRAM.bin ]; then
+    install -D -m 644 /firmware_overlay/WIFI_NVRAM.bin /tmp/rootfs/vendor/firmware/WIFI_NVRAM.bin
+else
+    echo "warning: WIFI_NVRAM.bin missing, WiFi will use a random MAC" >&2
+fi
+depmod -b /tmp/rootfs "$KVER"
 # Install reboot-fastboot helper
 cat << "RFB_EOF" > /tmp/rootfs/usr/local/bin/reboot-fastboot
 #!/bin/sh

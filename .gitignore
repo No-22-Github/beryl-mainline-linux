@@ -24,3 +24,7 @@ modules.order
 *.key
 *.pem
 wpa_supplicant.conf
+
+# Python bytecode
+__pycache__/
+*.pyc

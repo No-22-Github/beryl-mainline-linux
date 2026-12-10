@@ -1,0 +1,11 @@
+# Example WiFi profile for the system wpa_supplicant daemon.
+# Copy to /etc/wpa_supplicant/wpa_supplicant.conf and adjust SSID/PSK.
+# (wpa_supplicant connects automatically; dhcpcd handles DHCP/DNS.)
+ctrl_interface=/run/wpa_supplicant
+update_config=1
+country=CN
+
+network={
+    ssid="OpenWrt_AX6S"
+    psk="your-passphrase"
+}

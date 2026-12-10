@@ -122,6 +122,20 @@ int32_t emi_mem_init(struct mt66xx_chip_info *chip, void *dev)
 #if IS_ENABLED(CFG_SUPPORT_CONNAC1X)
 		emi->pa = gConEmiPhyBase;
 		emi->size = gConEmiSize;
+		if (!emi->pa || !emi->size) {
+			/* gConEmiPhyBase is exported by wmt_drv and is filled in
+			 * when WMT initialises CONNSYS (wmt_loader's
+			 * COMBO_IOCTL_DO_MODULE_INIT). If the WiFi driver probes
+			 * before that, the EMI window is unusable and the RAM
+			 * code download would silently write nowhere.
+			 */
+			DBGLOG(INIT, ERROR,
+			       "gConEmiPhyBase/size not ready (0x%llx/0x%llx): initialise WMT (wmt_loader) before probing this driver\n",
+			       (unsigned long long)gConEmiPhyBase,
+			       (unsigned long long)gConEmiSize);
+			ret = -ENODEV;
+			goto exit;
+		}
 #endif
 #endif
 		break;
@@ -236,13 +250,21 @@ int32_t emi_mem_write(struct mt66xx_chip_info *chip,
 
 	emi = &chip->rEmiInfo;
 
-	if (!emi->initialized)
+	if (!emi->initialized) {
+		DBGLOG(HAL, ERROR,
+		       "EMI memory not initialised, drop write: addr 0x%08x len 0x%x (RAM code would not be downloaded!)\n",
+		       offset, size);
 		return -EINVAL;
+	}
 
 	offset = emi_mem_offset_convert(offset);
 
-	if (!__emi_mem_sanity_chk(chip, offset, buf, size))
+	if (!__emi_mem_sanity_chk(chip, offset, buf, size)) {
+		DBGLOG(HAL, ERROR,
+		       "EMI write out of range: offset 0x%08x len 0x%x emi size 0x%x\n",
+		       offset, size, emi->size);
 		return -EINVAL;
+	}
 
 	if (emi_is_remap_type(emi->type)) {
 #if CFG_MTK_ANDROID_EMI

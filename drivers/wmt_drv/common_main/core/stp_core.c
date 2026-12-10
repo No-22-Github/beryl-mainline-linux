@@ -1014,9 +1014,20 @@ static INT32 wmt_parser_data(PUINT8 buffer, UINT32 length, UINT8 type)
 	UINT32 packet_length = 0;
 
 	while (parser_length < length) {
+		/* a WMT packet needs at least the 4 byte header */
+		if (length - parser_length < 4) {
+			STP_WARN_FUNC("truncated wmt header: have %u bytes, need 4\n",
+				      length - parser_length);
+			break;
+		}
 		wmtsubtype = buffer[parser_length + 1];
 		packet_length = buffer[parser_length + 3] << 8;
 		packet_length += buffer[parser_length + 2];
+		if (packet_length + 4 > length - parser_length) {
+			STP_WARN_FUNC("truncated wmt packet: len %u, have %u\n",
+				      packet_length + 4, length - parser_length);
+			break;
+		}
 		STP_DBG_FUNC("wmt sub type (%d)\n", wmtsubtype);
 		if (wmtsubtype == WMT_LTE_COEX_FLAG) {
 #if CFG_WMT_LTE_COEX_HANDLING

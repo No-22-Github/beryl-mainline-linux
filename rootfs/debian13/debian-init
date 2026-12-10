@@ -63,6 +63,12 @@ chmod 755 /run/sshd
 /usr/sbin/sshd -D -e >/var/log/sshd.log 2>&1 &
 busybox telnetd -l /bin/bash -p 23 2>/dev/null || true
 sleep 1
+# MT6375 battery/charger: create i2c device nodes and load the battery driver
+for _i in 0 1 2 3 4 5 6 7 8 9 10 11; do
+    [ -e /dev/i2c-$_i ] || mknod /dev/i2c-$_i c 89 $_i 2>/dev/null || true
+done
+modprobe mt6375_beryl 2>/dev/null || \
+    insmod /lib/modules/7.4.0-rc6-mainline/mt6375_beryl.ko 2>/dev/null || true
 
 # Bring up Wi-Fi on 6.12 GKI; show live Debian dashboard on Mainline 7.4
 case "$KVER" in
@@ -72,6 +78,35 @@ case "$KVER" in
         fi
         ;;
     *)
+        # ------------------------------------------------------------------
+        # Mainline 7.4: load the module set listed in /etc/modules-load.d
+        # (systemd-compatible config; this image has no systemd, so the loop
+        # below implements the same semantics).  For WiFi a single entry is
+        # enough: modprobe resolves btif_drv/mtk_wifi_shim/wmt_drv/
+        # wmt_chrdev_wifi through the modules' symbol dependencies, wmt_drv
+        # initialises CONNSYS+EMI itself, and wlan_drv_gen4m_6855 powers the
+        # chip on (auto_power_on=1) using the board NVRAM record configured in
+        # /etc/modprobe.d/beryl-wifi.conf.
+        # ------------------------------------------------------------------
+        for _f in /etc/modules-load.d/*.conf; do
+            [ -r "$_f" ] || continue
+            while read -r _mod _rest; do
+                case "$_mod" in ''|'#'*) continue;; esac
+                modprobe "$_mod" 2>/dev/null || \
+                    echo "modprobe $_mod failed" >&2
+            done < "$_f"
+        done
+
+        # Standard network daemons: wpa_supplicant connects with the profile in
+        # /etc/wpa_supplicant/wpa_supplicant.conf, dhcpcd takes the lease and
+        # writes /etc/resolv.conf.  Both run as daemons; no per-connection glue.
+        if [ -e /sys/class/net/wlan0 ] && [ -x /usr/sbin/wpa_supplicant ]; then
+            mkdir -p /run/wpa_supplicant
+            start-stop-daemon -S -b -x /usr/sbin/wpa_supplicant -- \
+                -i wlan0 -c /etc/wpa_supplicant/wpa_supplicant.conf
+            start-stop-daemon -S -b -x /usr/sbin/dhcpcd -- -q wlan0
+        fi
+
         if [ -c /dev/tty0 ]; then
             {
                 printf "\033[2J\033[H"

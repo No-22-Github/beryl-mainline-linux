@@ -176,6 +176,18 @@ module_param_named(ap, gprifnameap, charp, 0000);
 char *gprifnamenvram = "";
 module_param_named(nvram, gprifnamenvram, charp, 0000);
 
+/*
+ * Mainline port: the vendor stack powers WiFi on from userspace (Android's
+ * wlan_assistant writes "1" into /dev/wmtWifi).  On a plain Linux system there
+ * is no such daemon, so the driver can do the equivalent call itself once the
+ * WMT callbacks are registered.  This makes `modprobe wlan_drv_gen4m_6855`
+ * fully self-contained (wlan0 comes up with the correct NVRAM MAC).
+ */
+static int wl_auto_power_on = 1;
+module_param_named(auto_power_on, wl_auto_power_on, int, 0444);
+MODULE_PARM_DESC(auto_power_on,
+		 "power on WiFi from the driver after probe (default 1)");
+
 /* NIC interface name */
 #ifdef CFG_COMBO_SLT_GOLDEN
 #define NIC_INF_NAME    "ra%d"
@@ -3043,7 +3055,7 @@ static int wlanSetMacAddress(struct net_device *ndev, void *addr)
 #endif
 	}
 
-	COPY_MAC_ADDR(ndev->dev_addr, sa->sa_data);
+	dev_addr_set(ndev, (const u8 *)sa->sa_data);
 
 	return WLAN_STATUS_SUCCESS;
 }				/* end of wlanSetMacAddr() */
@@ -6210,8 +6222,8 @@ static int32_t wlanOnPreNetRegister(struct GLUE_INFO *prGlueInfo,
 				DBGLOG(INIT, WARN, "set MAC%f addr fail 0x%x\n",
 								i, rStatus);
 			} else {
-				kalMemCopy(ndev->dev_addr,
-					&MacAddr.sa_data, ETH_ALEN);
+				dev_addr_set(ndev,
+					(const u8 *)&MacAddr.sa_data);
 				kalMemCopy(ndev->perm_addr,
 					ndev->dev_addr,	ETH_ALEN);
 #if CFG_SHOW_MACADDR_SOURCE
@@ -7684,6 +7696,20 @@ static int initWlan(void)
 
 #if CFG_MTK_ANDROID_WMT
 	register_plat_connsys_cbs();
+
+	/* Mainline port: power WiFi on from the driver.  The vendor flow expects
+	 * Android userspace (wlan_assistant) to write "1" into /dev/wmtWifi;
+	 * this is exactly the call that write performs, so plain Linux setups get
+	 * wlan0 from `modprobe` alone.  auto_power_on=0 restores the vendor
+	 * behaviour for debugging.
+	 */
+	if (wl_auto_power_on) {
+		if (mtk_wcn_wmt_func_on(WMTDRV_TYPE_WIFI) == MTK_WCN_BOOL_FALSE)
+			DBGLOG(INIT, ERROR,
+			       "auto power on failed, no wlan0 (use /dev/wmtWifi)\n");
+		else
+			DBGLOG(INIT, INFO, "auto power on done\n");
+	}
 #else
 	ret = glBusFuncOn();
 	if (ret)

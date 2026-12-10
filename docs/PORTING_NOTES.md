@@ -151,3 +151,24 @@
 3. **Kernel API Delta (Linux 6.12 → Mainline 6.14+)**:
    - Minor `cfg80211_ops` / `net_device` / `timer_list` (`from_timer` → `timer_container_of`) / `strlcpy` cleanups in `wlan-core-gen4m` and `wmt_drv`.
 4. **Verdict**: Forward-porting MT6631 Wi-Fi to mainline is **feasible as an out-of-tree DKMS/module stack** once Phase 3 SoC drivers (clocks, scpsys, pinctrl, MT6363 PMIC) are up. Until then, USB CDC-ECM networking provides reliable host connectivity on mainline, while the GKI 6.12 build already has working native MT6631 Wi-Fi.
+
+### 4.4 现况（2026-12-10）：已移植成功，冷启动全自动连网
+
+上面的评估已被实践完成。最终形态是**纯内核 + 标准系统配置**，运行时没有任何
+Android 用户态或自定义 bring-up 脚本：
+
+- `btif_drv` + `mtk_wifi_shim` + `wmt_drv` + `wmt_chrdev_wifi` + `wlan_drv_gen4m_6855`
+  在 mainline `7.4.0-rc6` 构建/加载，`depmod` 用符号依赖自动排出加载顺序，由
+  `/etc/modules-load.d/beryl-wifi.conf` 一行触发 `modprobe`。
+- ROM patch 信息由内核解析（`wmt_ctrl_rom_patch_info_local`）；WMT/CONNSYS 由
+  `wmt_drv` 在 `module_init` 里自举（`wmt_detect_kernel_init`），不再需要
+  `/vendor/bin/wmt_loader`。
+- WiFi 由驱动自己上电（`auto_power_on=1`），不需要写 `/dev/wmtWifi`。
+- 板级 NVRAM（真实 MAC + RF 校准）从 stock `nvram` 分区提取为
+  `/vendor/firmware/WIFI_NVRAM.bin`，由 `request_firmware` 加载 —— MAC 固定。
+- 连网交给系统的 `wpa_supplicant`（配置文件里带 SSID/PSK）+ `dhcpcd`。
+
+细节与复现步骤见 `docs/WIFI_L1_PROGRESS.md` §6（根因）和 §7（系统化）。
+
+一条仍然成立的前提：`/vendor/firmware/WIFI_RAM_CODE_soc2_2__1.bin` 必须指向 1b 镜像
+（`WIFI_RAM_CODE_soc2_2_1b_1.bin`），且 `soc2_2_ram_*_1b_1_hdr.bin` 与之同 release。

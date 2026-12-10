@@ -958,8 +958,10 @@ void kalUpdateMACAddress(struct GLUE_INFO *prGlueInfo,
 
 	if (UNEQUAL_MAC_ADDR(prGlueInfo->prDevHandler->dev_addr,
 			     pucMacAddr))
-		memcpy(prGlueInfo->prDevHandler->dev_addr, pucMacAddr,
-		       PARAM_MAC_ADDR_LEN);
+		/* mainline: dev_addr must go through the helper, direct
+		 * memcpy trips dev_addr_check() ("Incorrect netdev->dev_addr")
+		 */
+		dev_addr_set(prGlueInfo->prDevHandler, pucMacAddr);
 }
 
 #if CFG_TCP_IP_CHKSUM_OFFLOAD

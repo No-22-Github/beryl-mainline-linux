@@ -1419,7 +1419,7 @@ u_int8_t glRegisterP2P(struct GLUE_INFO *prGlueInfo, const char *prDevName,
 			"Set p2p role[%d] mac to " MACSTR " fgIsApMode(%d)\n",
 			i, MAC2STR(rMacAddr), fgIsApMode);
 
-		kalMemCopy(prP2pDev->dev_addr, rMacAddr, ETH_ALEN);
+		dev_addr_set(prP2pDev, rMacAddr);
 		kalMemCopy(prP2pDev->perm_addr, prP2pDev->dev_addr, ETH_ALEN);
 
 		if (glSetupP2P(prGlueInfo, prP2pWdev, prP2pDev, i,
@@ -2347,7 +2347,7 @@ skip_role:
 		return -EINVAL;
 	}
 
-	COPY_MAC_ADDR(prDev->dev_addr, sa->sa_data);
+	dev_addr_set(prDev, (const u8 *)sa->sa_data);
 
 	if ((prP2pInfo->prDevHandler == prDev)
 		&& mtk_IsP2PNetDevice(prGlueInfo, prDev)) {

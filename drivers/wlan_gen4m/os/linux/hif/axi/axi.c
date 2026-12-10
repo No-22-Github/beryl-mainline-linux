@@ -465,19 +465,46 @@ static int mtk_axi_probe(struct platform_device *pdev)
 
 	axiSetupFwFlavor(pdev, prDriverData);
 
-	if (!axiCsrIoremap(pdev))
+	if (!axiCsrIoremap(pdev)) {
+		ret = -ENOMEM;
 		goto exit;
+	}
 
 	ret = axiDmaSetup(pdev, prDriverData);
 	if (ret)
 		goto exit;
 
-	emi_mem_init(prChipInfo, pdev);
+	/* The RAM code is written straight into the shared EMI window
+	 * (wlanDownloadEMISection -> emi_mem_write), whose base/size are owned by
+	 * the WMT driver and only become valid once WMT has been initialised
+	 * (wmt_drv loaded and /dev/wmtdetect initialised via wmt_loader).
+	 * Probing earlier used to "succeed" with an unmapped EMI window; the
+	 * firmware download then silently skipped the EMI regions and the chip
+	 * was started on top of uninitialised memory (WiFi MCU exception
+	 * ipc=0xF03128B8). Fail the probe instead so the load-order problem is
+	 * visible and cannot corrupt a boot.
+	 */
+	ret = emi_mem_init(prChipInfo, pdev);
+	if (ret) {
+		DBGLOG(INIT, ERROR,
+		       "emi_mem_init failed(%d): init wmt_drv/wmt_loader before loading this driver\n",
+		       ret);
+		goto exit;
+	}
 	ret = halAllocHifMem(pdev, prDriverData);
 	if (ret)
 		goto exit;
 
 exit:
+	if (ret) {
+		/* Undo the parts that did succeed so a later insmod of this
+		 * module can retry instead of tripping over stale mappings. */
+		axiCsrIounmap(pdev, prChipInfo);
+		halFreeHifMem(pdev);
+		of_reserved_mem_device_release(&pdev->dev);
+		emi_mem_uninit(prChipInfo, pdev);
+		platform_set_drvdata(pdev, NULL);
+	}
 	DBGLOG(INIT, INFO, "mtk_axi_probe() done, ret: %d\n", ret);
 	return ret;
 }

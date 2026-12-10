@@ -33,6 +33,7 @@
 #include "osal_typedef.h"
 #include "osal.h"
 
+#include <linux/firmware.h>
 #include "wmt_ctrl.h"
 #include "wmt_core.h"
 #include "wmt_lib.h"
@@ -646,6 +647,88 @@ INT32 wmt_ctrl_get_patch_info(P_WMT_CTRL_DATA pWmtCtrlData)
 	return 0;
 }
 
+/*
+ * MT6855 / MT6631 ROM patch information, resolved in-kernel.
+ *
+ * The vendor stack asks userspace for this (wmt_ctrl_ul_cmd("srh_rom_patch") ->
+ * /vendor/bin/wmt_launcher), which drags in Android Bionic + libfakeprop and
+ * breaks on mainline.  Everything we need is in the patch headers:
+ *
+ *   struct wmt_rom_patch (big endian):
+ *     0x00 ucDateTime[16]  0x10 ucPLat[4]  0x14 u2HwVer  0x16 u2SwVer
+ *     0x18 u4PatchAddr     0x1c u4PatchType  0x20 u4CRC[4]
+ *
+ * u4PatchAddr is 0x11xxxxxx where the low 24 bits are the EMI offset that the
+ * download code consumes through addRess[0..2] (little endian).
+ */
+static const struct {
+	ENUM_WMTDRV_TYPE_T type;
+	const char *file;
+} wmt_rom_patch_files[] = {
+	/* 1b is the revision this device actually needs: with 1c the RF calibration
+	 * command gets no response at all (measured 2026-12-10). */
+	{ WMTDRV_TYPE_BT,   "soc2_2_ram_bt_1b_1_hdr.bin" },
+	{ WMTDRV_TYPE_BT,   "soc2_2_ram_bt_1c_1_hdr.bin" },
+	{ WMTDRV_TYPE_WIFI, "soc2_2_ram_wifi_1b_1_hdr.bin" },
+	{ WMTDRV_TYPE_WIFI, "soc2_2_ram_wifi_1c_1_hdr.bin" },
+	{ WMTDRV_TYPE_WMT,  "soc2_2_ram_mcu_1b_1_hdr.bin" },
+	{ WMTDRV_TYPE_WMT,  "soc2_2_ram_mcu_1c_1_hdr.bin" },
+};
+
+static INT32 wmt_ctrl_rom_patch_info_local(P_DEV_WMT pDev)
+{
+	const struct firmware *fw;
+	struct wmt_rom_patch_info info;
+	struct wmt_rom_patch hdr;
+	UINT32 addr, hdrType;
+	INT32 i, loaded = 0;
+
+	for (i = 0; i < (INT32)ARRAY_SIZE(wmt_rom_patch_files); i++) {
+		if (pDev->pWmtRomPatchInfo[wmt_rom_patch_files[i].type])
+			continue;
+
+		if (request_firmware(&fw, wmt_rom_patch_files[i].file, NULL)) {
+			WMT_ERR_FUNC("local patch info: cannot load %s\n",
+				     wmt_rom_patch_files[i].file);
+			continue;
+		}
+		if (fw->size < sizeof(struct wmt_rom_patch)) {
+			WMT_ERR_FUNC("local patch info: %s too small (%zu)\n",
+				     wmt_rom_patch_files[i].file, fw->size);
+			release_firmware(fw);
+			continue;
+		}
+		osal_memcpy(&hdr, fw->data, sizeof(hdr));
+		release_firmware(fw);
+
+		/* header fields are big endian */
+		/*
+		 * u4PatchAddr layout (big endian): 0x11TT_AAA_
+		 *   bit[31:24] tag (0x11 / 0xF0), bit[23:8] offset from the AP EMI base,
+		 *   low byte tag.  Only bits[23:8] are the real EMI offset, so mask
+		 *   with 0x00FFFF00 (bt 0x170000 / wifi 0x2A0000 / mcu 0x0).
+		 */
+		addr = hdr.u4PatchAddr & 0x00FFFF00;
+		hdrType = hdr.u4PatchType >> 24;
+
+		osal_memset(&info, 0, sizeof(info));
+		info.type = wmt_rom_patch_files[i].type;
+		info.addRess[0] = addr & 0xff;
+		info.addRess[1] = (addr >> 8) & 0xff;
+		info.addRess[2] = (addr >> 16) & 0xff;
+		osal_strncpy((PINT8)info.patchName, (PINT8)wmt_rom_patch_files[i].file,
+			     sizeof(info.patchName) - 1);
+
+		WMT_INFO_FUNC("local patch info: %s type=%d hdrType=%u emiOff=0x%x\n",
+			      wmt_rom_patch_files[i].file, wmt_rom_patch_files[i].type,
+			      hdrType, addr);
+
+		wmt_lib_set_rom_patch_info(&info, wmt_rom_patch_files[i].type);
+		loaded++;
+	}
+	return loaded ? 0 : -1;
+}
+
 INT32 wmt_ctrl_get_rom_patch_info(P_WMT_CTRL_DATA pWmtCtrlData)
 {
 	P_DEV_WMT pDev = &gDevWmt;	/* single instance */
@@ -663,11 +746,16 @@ INT32 wmt_ctrl_get_rom_patch_info(P_WMT_CTRL_DATA pWmtCtrlData)
 	WMT_DBG_FUNC("ip version is [%x] [%x]\n", pDev->ip_ver, pDev->fw_ver);
 
 	if (!pDev->pWmtRomPatchInfo[WMTDRV_TYPE_WMT]) {
-		osal_snprintf(cmdStr, NAME_MAX, "srh_rom_patch");
-		ret = wmt_ctrl_ul_cmd(pDev, cmdStr);
+		/* Resolve patch name + EMI offset from /vendor/firmware headers.
+		 * This removes the dependency on the Android userspace daemon. */
+		ret = wmt_ctrl_rom_patch_info_local(pDev);
 		if (ret) {
-			WMT_WARN_FUNC("wmt_ctrl_ul_cmd fail(%d)\n", ret);
-			return -1;
+			osal_snprintf(cmdStr, NAME_MAX, "srh_rom_patch");
+			ret = wmt_ctrl_ul_cmd(pDev, cmdStr);
+			if (ret) {
+				WMT_WARN_FUNC("wmt_ctrl_ul_cmd fail(%d)\n", ret);
+				return -1;
+			}
 		}
 	}
 

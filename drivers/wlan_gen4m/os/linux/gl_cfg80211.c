@@ -6934,8 +6934,8 @@ struct wireless_dev *mtk_cfg80211_add_iface(struct wiphy *wiphy,
 		DBGLOG(INIT, WARN, "set MAC%f addr fail 0x%x\n",
 			ucAisIndex, rStatus);
 	} else {
-		kalMemCopy(prDevHandler->dev_addr,
-			&MacAddr.sa_data, ETH_ALEN);
+		dev_addr_set(prDevHandler,
+			(const u8 *)&MacAddr.sa_data);
 		kalMemCopy(prDevHandler->perm_addr,
 			prDevHandler->dev_addr, ETH_ALEN);
 #if CFG_SHOW_MACADDR_SOURCE
