@@ -28,3 +28,6 @@ wpa_supplicant.conf
 # Python bytecode
 __pycache__/
 *.pyc
+
+# Local Wi-Fi credentials for the NetworkManager profile
+*.nmconnection

@@ -493,10 +493,10 @@ mtk_wcn_common_drv_init()   // WMT_init -> wmt_lib_init（建 /dev/stpwmt、wmtd
 | 组件 | 机制 |
 | --- | --- |
 | 模块安装 | `/lib/modules/$(uname -r)/extra/*.ko` + `depmod -a`（`modprobe` 用符号依赖自动排出 `btif_drv → mtk_wifi_shim → wmt_drv → wmt_chrdev_wifi → wlan_drv_gen4m_6855` 的顺序） |
-| 模块自动加载 | `/etc/modules-load.d/beryl-wifi.conf` 只写一行 `wlan_drv_gen4m_6855`；`/sbin/debian-init` 里有一个**通用**的 modules-load.d 读取循环（本 rootfs 没有 systemd，语义与 systemd-modules-load 一致） |
+| 模块自动加载 | `/etc/modules-load.d/beryl-wifi.conf` 只写一行 `wlan_drv_gen4m_6855`；systemd 的 `systemd-modules-load` 负责加载 |
 | NVRAM 参数 | `/etc/modprobe.d/beryl-wifi.conf` |
-| WiFi 连接 | 标准 `wpa_supplicant` 守护进程 + `/etc/wpa_supplicant/wpa_supplicant.conf`（auto-connect 由 wpa_supplicant 自己完成） |
-| DHCP / DNS | `dhcpcd` 守护进程（等 carrier、自动续租、写 `/etc/resolv.conf`） |
+| WiFi 连接 | NetworkManager 1.52，自己通过 D-Bus 拉起 `wpa_supplicant`（nl80211）；profile 在 `/etc/NetworkManager/system-connections/beryl-wifi.nmconnection` |
+| DHCP / DNS | NetworkManager 内置 DHCP 客户端；`rc-manager=file` 直接写 `/etc/resolv.conf` |
 
 冷启动实测（2026-12-10 深夜，`busybox reboot -f` 后）：
 
@@ -547,13 +547,12 @@ bring-up 关键信息），没有继续压。
 
 ### 7.4 关于 iwd / NetworkManager
 
-试过 **iwd 3.8**（更现代的文件式配置 + 内置 DHCP），但它需要内核的
-`CONFIG_CRYPTO_USER_API_HASH` / `CONFIG_CRYPTO_USER_API_SKCIPHER`（AF_ALG），
-当前内核 config 未开（`/proc/crypto` 里有 `ccm(aes)`/`cmac(aes)`，但没有 user API 入口），
-iwd 启动即报缺配置退出。**NetworkManager** 在这套 rootfs 上也不合适：
-它依赖 udev 做设备枚举，而本镜像用 busybox mdev、没有 systemd/udev 守护进程。
-所以选了 `wpa_supplicant + dhcpcd`（Debian 标准工具，零额外内核需求）。
+早期（busybox mdev、无 udev、无 systemd 的 rootfs）试过 **iwd 3.8**，它需要内核
+`CONFIG_CRYPTO_USER_API_HASH` / `CONFIG_CRYPTO_USER_API_SKCIPHER`（AF_ALG）；
+**NetworkManager** 也依赖 udev 做设备枚举，所以当时退回了 `wpa_supplicant + dhcpcd`。
 
-> 如果以后重建内核，打开 `CONFIG_CRYPTO_USER_API_HASH`、`CONFIG_CRYPTO_USER_API_SKCIPHER`、
-> `CONFIG_CRYPTO_ECB/CBC/CMAC/HMAC/AES/DES/SHA1/SHA256/SHA512`、`CONFIG_KEY_DH_OPERATIONS`
-> 后，可以再评估用 iwd 或 NetworkManager 替代（届时连网配置会更集中）。
+现在 rootfs 已切换到 **systemd 257 + udev**，并且内核补上了
+`CONFIG_CRYPTO_USER_API_HASH/SKCIPHER/AEAD`、`CONFIG_KEY_DH_OPERATIONS`，
+**NetworkManager 1.52 成为默认网络管理器**：它通过 D-Bus 驱动 `wpa_supplicant`，
+`nmcli` 管理连接，`iw` 仍可直接使用（两者共享同一个 nl80211 wiphy）。
+细节见 `docs/SYSTEMD_DOCKER.md`。

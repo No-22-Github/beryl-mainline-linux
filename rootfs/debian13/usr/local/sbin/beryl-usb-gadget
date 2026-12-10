@@ -1,0 +1,51 @@
+#!/bin/sh
+# Set up the USB CDC-ECM gadget (usb0) on configfs and bind it to the UDC.
+#
+# Runs from beryl-usb-gadget.service before NetworkManager, so usb0 appears as
+# a normal, unconfigured Ethernet interface that NM can activate with the
+# usb0.nmconnection profile.  The initramfs rescue path has its own copy.
+set -e
+
+G=/sys/kernel/config/usb_gadget/beryl
+
+[ -e /sys/kernel/config/usb_gadget ] || {
+    echo "configfs is not mounted at /sys/kernel/config" >&2
+    exit 1
+}
+
+mkdir -p "$G"
+echo 0x1d6b > "$G/idVendor"
+echo 0x0104 > "$G/idProduct"
+echo 0x0100 > "$G/bcdDevice"
+echo 0x0200 > "$G/bcdUSB"
+echo 0x02 > "$G/bDeviceClass"
+
+mkdir -p "$G/strings/0x409"
+echo "beryl-01" > "$G/strings/0x409/serialnumber"
+echo "Redmi" > "$G/strings/0x409/manufacturer"
+echo "Beryl Native Linux" > "$G/strings/0x409/product"
+
+mkdir -p "$G/configs/c.1/strings/0x409"
+echo "CDC ECM" > "$G/configs/c.1/strings/0x409/configuration"
+echo 500 > "$G/configs/c.1/MaxPower"
+
+mkdir -p "$G/functions/ecm.usb0"
+echo "02:11:22:33:44:55" > "$G/functions/ecm.usb0/dev_addr"
+echo "02:11:22:33:44:56" > "$G/functions/ecm.usb0/host_addr"
+[ -L "$G/configs/c.1/ecm.usb0" ] || ln -s "$G/functions/ecm.usb0" "$G/configs/c.1/"
+
+i=0
+while [ "$i" -lt 30 ]; do
+    UDC=$(ls /sys/class/udc 2>/dev/null | head -n 1)
+    [ -n "$UDC" ] && break
+    i=$((i + 1))
+    sleep 1
+done
+[ -n "${UDC:-}" ] || { echo "no UDC available" >&2; exit 1; }
+
+# Unbind first in case the gadget is already bound.
+if [ -s "$G/UDC" ]; then
+    echo "" > "$G/UDC" 2>/dev/null || true
+fi
+echo "$UDC" > "$G/UDC"
+echo "USB ECM gadget bound to $UDC"

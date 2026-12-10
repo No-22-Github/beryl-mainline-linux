@@ -1,0 +1,16 @@
+[Unit]
+Description=Save system time to the MT6685 hardware RTC
+Documentation=man:hwclock(8)
+DefaultDependencies=no
+After=sysinit.target
+Before=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+# busybox hwclock: -u = RTC runs in UTC, -w = systohc
+ExecStop=/bin/busybox hwclock -u -w
+
+[Install]
+WantedBy=multi-user.target

@@ -1,9 +1,0 @@
-#!/bin/sh
-MISC=$(for d in /sys/block/sdc/sdc*/uevent; do grep -q "^PARTNAME=misc$" "$d" && echo "/dev/$(basename $(dirname $d))"; done)
-if [ -z "$MISC" ]; then
-    echo "misc partition not found" >&2
-    exit 1
-fi
-printf "reboot-bootloader\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0" | dd of="$MISC" bs=32 count=1 conv=notrunc,fsync 2>/dev/null
-sync
-reboot -f

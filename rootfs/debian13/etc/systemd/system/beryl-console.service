@@ -1,0 +1,12 @@
+[Unit]
+Description=Boot dashboard on the framebuffer console
+After=getty@tty1.service multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/beryl-console
+# the dashboard clears tty0; reprint the login prompt afterwards
+ExecStartPost=/bin/systemctl --no-block restart getty@tty1.service
+
+[Install]
+WantedBy=multi-user.target

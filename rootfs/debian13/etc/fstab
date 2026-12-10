@@ -1,0 +1,6 @@
+# /etc/fstab — root is mounted by the initramfs, this entry lets systemd
+# remount it with the intended options and keeps tools happy.
+LABEL=beryl-debian  /  ext4  defaults,noatime  0 1
+
+# Needed by beryl-usb-gadget.service.
+configfs  /sys/kernel/config  configfs  defaults  0 0

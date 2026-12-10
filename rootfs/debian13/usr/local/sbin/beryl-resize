@@ -1,0 +1,13 @@
+#!/bin/sh
+# One-shot: grow the ext4 root filesystem to the full userdata partition.
+# resize2fs supports online growth on a mounted ext4 filesystem.
+set -e
+
+[ "$(findmnt -n -o FSTYPE /)" = "ext4" ] || exit 0
+dev=$(findmnt -n -o SOURCE /)
+[ -b "$dev" ] || exit 0
+
+echo "beryl-resize: growing $dev"
+resize2fs "$dev"
+mkdir -p /var/lib
+touch /var/lib/beryl-resized

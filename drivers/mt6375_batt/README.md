@@ -97,8 +97,8 @@ ssh root@172.16.42.1 "depmod -a $K && modprobe mt6375_beryl"
 ```
 
 The module defers its own probe (retrying for ~30 s) because the i2c controller
-probes several seconds after module load, so it is safe to `insmod` early from
-the init script — see `rootfs/debian13/debian-init`.
+probes several seconds after module load, so it is safe to load early through
+`/etc/modules-load.d/beryl-battery.conf`.
 
 ## Verify
 

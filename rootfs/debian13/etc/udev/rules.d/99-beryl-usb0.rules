@@ -1,0 +1,4 @@
+# NetworkManager ships 85-nm-unmanaged.rules, which marks every USB gadget
+# netdev (DEVTYPE=gadget) unmanaged by default.  On beryl usb0 is the primary
+# SSH link, so let NetworkManager own it (99-* sorts after 85-*).
+ACTION=="add|change", SUBSYSTEM=="net", ENV{DEVTYPE}=="gadget", ENV{NM_UNMANAGED}="0"

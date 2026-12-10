@@ -1,0 +1,15 @@
+[Unit]
+Description=USB CDC-ECM gadget (usb0)
+Documentation=file:///usr/local/sbin/beryl-usb-gadget
+Requires=sys-kernel-config.mount
+After=sys-kernel-config.mount sysinit.target
+Wants=network-pre.target
+Before=network-pre.target NetworkManager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/beryl-usb-gadget
+
+[Install]
+WantedBy=multi-user.target

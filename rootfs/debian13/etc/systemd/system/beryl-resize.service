@@ -1,0 +1,14 @@
+[Unit]
+Description=Expand the root filesystem to fill the userdata partition
+Documentation=file:///usr/local/sbin/beryl-resize
+ConditionPathExists=!/var/lib/beryl-resized
+After=local-fs.target
+Before=multi-user.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/beryl-resize
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,14 @@
+#!/bin/sh
+# Reboot into the bootloader.
+#
+# This LK does not act on the Android misc "boot-bootloader" command; it reads
+# the MTK boot-mode field in TOPRGU instead (syscon-reboot-mode in the stock
+# DTS: offset 0x24, mask 0x0f, bootloader = 0x03).
+set -e
+
+REG=0x1c007024
+val=$(busybox devmem "$REG" 32)
+new=$(printf '0x%08x' $(( (val & ~0xf) | 0x3 )))
+busybox devmem "$REG" 32 "$new"
+sync
+reboot

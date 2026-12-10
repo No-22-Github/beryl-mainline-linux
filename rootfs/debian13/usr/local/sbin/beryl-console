@@ -1,0 +1,35 @@
+#!/bin/sh
+# Draw the beryl boot dashboard on the framebuffer console (tty0).
+[ -c /dev/tty0 ] || exit 0
+
+{
+    printf '\033[2J\033[H'
+    echo "========================================================"
+    echo "  Redmi Note 14 5G (MT6855) - Debian 13 + Mainline 7.4"
+    echo "========================================================"
+    echo ""
+    if command -v fastfetch >/dev/null 2>&1; then
+        fastfetch --pipe 2>/dev/null || uname -a
+    else
+        uname -a
+    fi
+    echo ""
+    echo "--- Network & Storage ---"
+    ip -br addr 2>/dev/null
+    df -h / 2>/dev/null
+    echo ""
+    echo "--- Services ---"
+    systemctl --no-pager --failed --no-legend 2>/dev/null | head -n 5
+    echo -n "wi-fi: "
+    if command -v nmcli >/dev/null 2>&1; then
+        nmcli -t -f GENERAL.STATE,IP4.ADDRESS dev show wlan0 2>/dev/null | tr '\n' ' '
+    fi
+    echo ""
+    echo -n "battery: "
+    cat /sys/class/power_supply/battery/capacity 2>/dev/null | tr -d '\n'
+    echo "%"
+    echo -n "docker: "
+    systemctl is-active docker 2>/dev/null
+    echo ""
+    echo "SSH: root@$(hostname) (Wi-Fi LAN or USB 172.16.42.1)"
+} >/dev/tty0 2>&1 || true

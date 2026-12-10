@@ -1,143 +1,156 @@
 #!/bin/bash
+# Build the Debian 13 (Trixie) ARM64 userdata image for beryl.
+#
+#   prebuilt/userdata-debian.img   ext4 image, label beryl-debian
+#
+# The image carries:
+#   - systemd as PID 1 (the initramfs execs /sbin/init directly)
+#   - NetworkManager + wpa_supplicant + iw  (nmcli-managed Wi-Fi, USB profile)
+#   - Docker (docker.io/containerd/runc) with the netfilter config from
+#     kernel/configs/mt6855_beryl_defconfig
+#   - the out-of-tree beryl modules from prebuilt/modules
+#   - board firmware from prebuilt/firmware (+ Wi-Fi/BT/connsys blobs
+#     snapshotted from the stock /vendor/firmware in prebuilt/firmware/vendor)
+#
+# Requires: Docker (arm64) and prebuilt/modules/*.ko built against the kernel.
+#
+# Usage: rootfs/debian13/build_debian.sh
+# Env:   SIZE=1500M     ext4 image size (grows online to the full partition)
 set -euo pipefail
 
-BASE="/Users/no22/.gemini/antigravity/scratch/beryl-debian"
-OUT="$BASE/out"
-mkdir -p "$OUT"
+HERE=$(cd "$(dirname "$0")" && pwd)
+REPO=$(cd "$HERE/../.." && pwd)
+OUT="$REPO/prebuilt"
+BASE="$OUT/rootfs-build"
+TAR="$BASE/debian-base.tar"
+KSIZE=${SIZE:-1500M}
+IMAGE=mt6855-kbuild:bookworm
+KDIR_VOL=${KDIR_VOL:-mt6855-linux-src}
+
+mkdir -p "$BASE" "$OUT"
+
+for f in "$OUT/modules/wlan_drv_gen4m_6855.ko" "$OUT/modules/mt6375_beryl.ko"; do
+    [ -f "$f" ] || {
+        echo "missing $f" >&2
+        echo "run scripts/build_wifi_modules.sh and scripts/build_battery_module.sh first" >&2
+        exit 1
+    }
+done
+[ -f "$OUT/firmware/WIFI_NVRAM.bin" ] || { echo "missing prebuilt/firmware/WIFI_NVRAM.bin" >&2; exit 1; }
+[ -x "$OUT/docker-cli/docker" ] || {
+    echo "missing prebuilt/docker-cli/docker (trixie docker.io has no CLI)" >&2
+    echo "run scripts/fetch_docker_cli.sh first" >&2
+    exit 1
+}
 
 SSH_PUBKEY=""
-if [ -f "$HOME/.ssh/id_ed25519.pub" ]; then
-    SSH_PUBKEY=$(cat "$HOME/.ssh/id_ed25519.pub")
-fi
+[ -f "$HOME/.ssh/id_ed25519.pub" ] && SSH_PUBKEY=$(cat "$HOME/.ssh/id_ed25519.pub")
 
-cat << 'DOCKER_EOF' > "$BASE/Dockerfile"
-FROM --platform=linux/arm64 debian:trixie-slim
+echo "== building base rootfs (arm64) =="
+docker build --platform linux/arm64 \
+    -t beryl-debian-rootfs:trixie \
+    -f "$HERE/Dockerfile" "$HERE"
 
-ENV DEBIAN_FRONTEND=noninteractive
-
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    openssh-server \
-    wpasupplicant \
-    iw \
-    iproute2 \
-    iputils-ping \
-    dhcpcd-base \
-    udhcpd \
-    rfkill \
-    net-tools \
-    dnsutils \
-    e2fsprogs \
-    kmod \
-    busybox-static \
-    procps \
-    htop \
-    vim-tiny \
-    curl \
-    wget \
-    ca-certificates \
-    sudo \
-    tmux \
-    fastfetch \
-    usbutils \
-    pciutils \
-    locales \
-    && rm -rf /var/lib/apt/lists/*
-
-# Configure OpenSSH for seamless root access over USB/LAN
-RUN mkdir -p /run/sshd /root/.ssh && \
-    chmod 700 /root/.ssh && \
-    sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config && \
-    sed -i 's/^#\?PermitEmptyPasswords.*/PermitEmptyPasswords yes/' /etc/ssh/sshd_config && \
-    sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config && \
-    sed -i 's/^#\?UsePAM.*/UsePAM no/' /etc/ssh/sshd_config && \
-    passwd -d root && \
-    ssh-keygen -A
-
-# udhcpd config for USB CDC-ECM (172.16.42.1/24)
-RUN mkdir -p /var/lib/misc && touch /var/lib/misc/udhcpd.leases && \
-    printf "start 172.16.42.2\nend 172.16.42.20\ninterface usb0\nopt subnet 255.255.255.0\nopt lease 86400\n" > /etc/udhcpd.conf
-
-# Generate en_US.UTF-8 locale
-RUN sed -i 's/^# *en_US.UTF-8/en_US.UTF-8/' /etc/locale.gen && locale-gen
-DOCKER_EOF
-
-echo "=== Building Debian 13 (Trixie) ARM64 base container ==="
-docker build --platform linux/arm64 -t beryl-debian-rootfs:trixie "$BASE"
-
-echo "=== Exporting rootfs and building ext4 image (1.2 GB, auto-resizes to 107.2 GB on boot) ==="
+echo "== exporting base rootfs =="
 CID=$(docker create --platform linux/arm64 beryl-debian-rootfs:trixie /bin/true)
 trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
-
-docker export "$CID" > "$OUT/debian-base.tar"
+docker export "$CID" > "$TAR"
 docker rm -f "$CID" >/dev/null 2>&1 || true
+trap - EXIT
+ls -lh "$TAR"
 
-# Install the repo's init script as PID 1 (it is generated/maintained as
-# rootfs/debian13/debian-init; /sbin/alpine-init is a symlink to it).
-cp "$(dirname "$0")/debian-init" "$BASE/debian-init"
-chmod 755 "$BASE/debian-init"
+echo "== installing overlay, firmware, modules and building ext4 image =="
+if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+    docker build -t "$IMAGE" -f "$REPO/docker/Dockerfile.kbuild" "$REPO/docker"
+fi
 
-# Build the ext4 userdata image inside Docker (so mke2fs -d preserves all Linux permissions/symlinks/device nodes!)
 docker run --rm --platform linux/arm64 \
-    -v "$BASE:/work" \
-    -v "$(dirname "$0")/etc:/etc_overlay:ro" \
-    -v "$(dirname "$0")/../../prebuilt/firmware:/firmware_overlay:ro" \
-    -v "/Users/no22/.gemini/antigravity/scratch/mt6855-mainline/out/modules:/wifi_mods:ro" \
+    -v "$BASE":/work \
+    -v "$HERE/etc":/overlay-etc:ro \
+    -v "$HERE/usr":/overlay-usr:ro \
+    -v "$OUT/firmware":/firmware:ro \
+    -v "$OUT/modules":/modules:ro \
+    -v "$OUT/docker-cli":/docker-cli:ro \
+    -v "$KDIR_VOL":/kern:ro \
     -e "SSH_PUBKEY=$SSH_PUBKEY" \
-    mt6855-kbuild:bookworm bash -c '
+    -e "KSIZE=$KSIZE" \
+    "$IMAGE" bash -c '
 set -euo pipefail
-apt-get update -qq && apt-get install -y -qq e2fsprogs kmod >/dev/null 2>&1 || true
 rm -rf /tmp/rootfs
 mkdir -p /tmp/rootfs
-tar xf /work/out/debian-base.tar -C /tmp/rootfs
-# Overlay /vendor firmware, /lib/modules (6.12), wifi-up.sh, wpa_supplicant.conf
-tar xzf /work/beryl-vendor-overlay.tar.gz -C /tmp/rootfs
-# Pre-install the out-of-tree CONNAC modules into the layout modprobe expects
-# (/lib/modules/<vermagic>/extra) and let depmod build the dependency graph.
-KVER=$(strings /wifi_mods/wlan_drv_gen4m_6855.ko 2>/dev/null | sed -n "s/^vermagic=\(.*\) .*/\1/p" | head -1)
-[ -n "$KVER" ] || KVER=$(uname -r)
-echo "installing modules for kernel $KVER"
+tar xf /work/debian-base.tar -C /tmp/rootfs
+
+echo "--- overlay /etc and /usr"
+cp -a /overlay-etc/. /tmp/rootfs/etc/
+cp -a /overlay-usr/. /tmp/rootfs/usr/
+chmod 755 /tmp/rootfs/usr/local/sbin/beryl-resize /tmp/rootfs/usr/local/sbin/beryl-console
+chmod 600 /tmp/rootfs/etc/NetworkManager/system-connections/*.nmconnection 2>/dev/null || true
+chmod 644 /tmp/rootfs/etc/udev/rules.d/99-beryl-usb0.rules
+
+# docker.io in trixie does not ship the CLI; install the static one.
+install -m755 /docker-cli/docker /tmp/rootfs/usr/bin/docker
+
+# Docker leaves /.dockerenv in the exported filesystem.  systemd would then
+# detect the phone as a "docker" container: it generates console-getty (which
+# fights getty@tty1) and systemd-zram-generator refuses to create zram swap.
+rm -f /tmp/rootfs/.dockerenv /tmp/rootfs/.dockerinit
+
+echo "--- board firmware -> /vendor/firmware"
+mkdir -p /tmp/rootfs/vendor/firmware
+cp -a /firmware/vendor/. /tmp/rootfs/vendor/firmware/ 2>/dev/null || true
+cp -f /firmware/WIFI_NVRAM.bin /tmp/rootfs/vendor/firmware/WIFI_NVRAM.bin
+if [ -f /firmware/WIFI_CUSTOM.bin ]; then
+    cp -f /firmware/WIFI_CUSTOM.bin /tmp/rootfs/vendor/firmware/
+fi
+
+echo "--- out-of-tree modules -> /lib/modules/<vermagic>/extra"
+KVER=$(strings /modules/wlan_drv_gen4m_6855.ko | sed -n "s/^vermagic=\([^ ]*\) .*/\1/p" | head -1)
+[ -n "$KVER" ] || { echo "cannot determine vermagic" >&2; exit 1; }
+echo "kernel release: $KVER"
 mkdir -p "/tmp/rootfs/lib/modules/$KVER/extra"
-cp /wifi_mods/*.ko "/tmp/rootfs/lib/modules/$KVER/extra/" 2>/dev/null || true
-# standard module configuration for the WiFi stack
-install -D -m 644 /etc_overlay/modprobe.d/beryl-wifi.conf /tmp/rootfs/etc/modprobe.d/beryl-wifi.conf
-install -D -m 644 /etc_overlay/modules-load.d/beryl-wifi.conf /tmp/rootfs/etc/modules-load.d/beryl-wifi.conf
-# board NVRAM record (real MAC + RF calibration), extracted from stock nvram
-if [ -f /firmware_overlay/WIFI_NVRAM.bin ]; then
-    install -D -m 644 /firmware_overlay/WIFI_NVRAM.bin /tmp/rootfs/vendor/firmware/WIFI_NVRAM.bin
-else
-    echo "warning: WIFI_NVRAM.bin missing, WiFi will use a random MAC" >&2
-fi
+cp /modules/*.ko "/tmp/rootfs/lib/modules/$KVER/extra/"
+# copies of the kernel metadata let depmod resolve built-in dependencies
+cp /kern/linux/modules.builtin "/tmp/rootfs/lib/modules/$KVER/" 2>/dev/null || true
+cp /kern/linux/modules.builtin.modinfo "/tmp/rootfs/lib/modules/$KVER/" 2>/dev/null || true
 depmod -b /tmp/rootfs "$KVER"
-# Install reboot-fastboot helper
-cat << "RFB_EOF" > /tmp/rootfs/usr/local/bin/reboot-fastboot
-#!/bin/sh
-MISC=$(for d in /sys/block/sdc/sdc*/uevent; do grep -q "^PARTNAME=misc$" "$d" && echo "/dev/$(basename $(dirname $d))"; done)
-if [ -z "$MISC" ]; then
-    echo "misc partition not found" >&2
-    exit 1
-fi
-printf "reboot-bootloader\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0" | dd of="$MISC" bs=32 count=1 conv=notrunc,fsync 2>/dev/null
-sync
-reboot -f
-RFB_EOF
-chmod 755 /tmp/rootfs/usr/local/bin/reboot-fastboot
-# Install debian-init as /sbin/debian-init and symlink /sbin/alpine-init -> debian-init (so init_boot_a works unchanged!)
-echo "beryl-debian" > /tmp/rootfs/etc/hostname
-printf "127.0.0.1 localhost beryl-debian\n::1 localhost beryl-debian\n" > /tmp/rootfs/etc/hosts
+
+echo "--- enable services (offline systemctl inside the rootfs)"
+SYSTEMD_OFFLINE=1 chroot /tmp/rootfs /bin/systemctl enable \
+    NetworkManager.service ssh.service docker.service containerd.service \
+    systemd-timesyncd.service beryl-usb-gadget.service beryl-hwclock.service \
+    beryl-resize.service beryl-udhcpd.service beryl-console.service >/dev/null
+SYSTEMD_OFFLINE=1 chroot /tmp/rootfs /bin/systemctl set-default multi-user.target >/dev/null
+# console-getty and getty@tty1 share the same VT; keep only the tty1 getty.
+SYSTEMD_OFFLINE=1 chroot /tmp/rootfs /bin/systemctl mask console-getty.service >/dev/null
+SYSTEMD_OFFLINE=1 chroot /tmp/rootfs /bin/systemctl is-enabled \
+    NetworkManager.service docker.service ssh.service beryl-resize.service
+
+echo "--- misc system configuration"
+echo "Asia/Shanghai" > /tmp/rootfs/etc/timezone
+ln -snf /usr/share/zoneinfo/Asia/Shanghai /tmp/rootfs/etc/localtime
+mkdir -p /tmp/rootfs/var/lib/systemd /tmp/rootfs/var/log/journal /tmp/rootfs/var/lib/misc
+touch /tmp/rootfs/var/lib/misc/udhcpd.leases
+: > /tmp/rootfs/etc/machine-id
+chmod 644 /tmp/rootfs/etc/machine-id
 printf "nameserver 223.5.5.5\nnameserver 119.29.29.29\n" > /tmp/rootfs/etc/resolv.conf
-cp /work/debian-init /tmp/rootfs/sbin/debian-init
-chmod 755 /tmp/rootfs/sbin/debian-init
-ln -sf debian-init /tmp/rootfs/sbin/alpine-init
-# Add Mac SSH pubkey
 if [ -n "$SSH_PUBKEY" ]; then
     mkdir -p /tmp/rootfs/root/.ssh
     chmod 700 /tmp/rootfs/root/.ssh
-    echo "$SSH_PUBKEY" > /tmp/rootfs/root/.ssh/authorized_keys
+    printf "%s\n" "$SSH_PUBKEY" > /tmp/rootfs/root/.ssh/authorized_keys
     chmod 600 /tmp/rootfs/root/.ssh/authorized_keys
 fi
-# Create ext4 image (1200 MB, expands online to 107.2 GB on first boot)
-rm -f /work/out/userdata-debian.img
-truncate -s 1200M /work/out/userdata-debian.img
-mke2fs -t ext4 -L beryl-debian -d /tmp/rootfs /work/out/userdata-debian.img
-ls -lh /work/out/userdata-debian.img
+
+echo "--- ext4 image ($KSIZE)"
+rm -f /work/userdata-debian.img
+truncate -s "$KSIZE" /work/userdata-debian.img
+mke2fs -t ext4 -L beryl-debian -d /tmp/rootfs /work/userdata-debian.img >/dev/null
+sync
+ls -lh /work/userdata-debian.img
+dumpe2fs -h /work/userdata-debian.img 2>/dev/null | grep -E "Block count|Free blocks|Filesystem label"
 '
+
+# /work is the scratch dir; publish the image at the documented path.
+mv "$BASE/userdata-debian.img" "$OUT/userdata-debian.img"
+
+echo "== done: $OUT/userdata-debian.img"
+echo "   fastboot flash userdata prebuilt/userdata-debian.img"

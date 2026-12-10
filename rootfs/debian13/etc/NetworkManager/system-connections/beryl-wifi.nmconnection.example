@@ -1,0 +1,28 @@
+# Template for the Wi-Fi profile used by NetworkManager on beryl.
+#
+# cp this file to beryl-wifi.nmconnection (same directory), fill in the real
+# SSID/PSK and keep mode 600.  The build script bakes every *.nmconnection file
+# into the userdata image.  If no real profile is present the image still boots
+# and SSH works over USB; connect once with:
+#     nmcli device wifi connect "<SSID>" password "<PSK>"
+[connection]
+id=beryl-wifi
+uuid=6d2b9c40-5a1e-4f8b-8c3d-2e7a9b1c4d55
+type=wifi
+interface-name=wlan0
+autoconnect=true
+
+[wifi]
+mode=infrastructure
+ssid=OpenWrt_AX6S
+
+[wifi-security]
+key-mgmt=wpa-psk
+psk=your-passphrase
+
+[ipv4]
+method=auto
+
+[ipv6]
+method=auto
+addr-gen-mode=stable-privacy

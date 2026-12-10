@@ -1,0 +1,151 @@
+#!/bin/sh
+# beryl initramfs init.
+#
+# Normal path: mount the Debian root filesystem from userdata, move the API
+# filesystems into it and exec systemd.  Nothing here is beryl-specific except
+# finding the partition by its GPT name.
+#
+# Rescue path (rootfs unusable): bring up the USB CDC-ECM gadget, a DHCP server
+# and telnetd so the phone can still be reached at 172.16.42.1.
+
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+log() { echo "beryl-initramfs: $*"; }
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+# devtmpfs is usually already mounted by the kernel (CONFIG_DEVTMPFS_MOUNT=y).
+mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+mkdir -p /dev/pts /dev/shm /run /tmp /newroot
+mount -t devpts devpts /dev/pts 2>/dev/null || true
+mount -t tmpfs tmpfs /dev/shm 2>/dev/null || true
+mount -t tmpfs tmpfs /run 2>/dev/null || true
+mount -t tmpfs tmpfs /tmp 2>/dev/null || true
+mount -t configfs configfs /sys/kernel/config 2>/dev/null || true
+
+exec </dev/null >/tmp/init.log 2>&1
+log "starting"
+
+mdev -s 2>/dev/null || true
+
+# Optional first-stage modules (the stock vendor_boot ramdisk ships some).
+if [ -f /lib/modules/modules.load ]; then
+    for pass in 1 2 3; do
+        while IFS= read -r mod; do
+            case "$mod" in
+                ''|\#*|aee_hangdet.ko|monitor_hang.ko) continue ;;
+            esac
+            [ -f "/lib/modules/$mod" ] && insmod "/lib/modules/$mod" 2>/dev/null || true
+        done < /lib/modules/modules.load
+    done
+fi
+
+find_userdata() {
+    i=0
+    while [ "$i" -lt 10 ]; do
+        for ue in /sys/class/block/*/uevent; do
+            if grep -q '^PARTNAME=userdata$' "$ue" 2>/dev/null; then
+                sed -n 's/^DEVNAME=//p' "$ue"
+                return 0
+            fi
+        done
+        i=$((i + 1))
+        sleep 1
+        mdev -s 2>/dev/null || true
+    done
+    return 1
+}
+
+USERDATA=$(find_userdata) || USERDATA=""
+log "userdata=${USERDATA:-not found}"
+
+if [ -n "$USERDATA" ] && [ -b "/dev/$USERDATA" ] &&
+   mount -t ext4 -o rw,noatime "/dev/$USERDATA" /newroot; then
+    mkdir -p /newroot/var/log
+    cat /tmp/init.log >> /newroot/var/log/initramfs.log 2>/dev/null || true
+    dmesg > /newroot/var/log/initramfs-dmesg.log 2>/dev/null || true
+
+    umount /sys/kernel/config 2>/dev/null || true
+    # Keep the API filesystems mounted across switch_root.
+    mount --move /dev /newroot/dev
+    mount --move /proc /newroot/proc
+    mount --move /sys /newroot/sys
+    mount --move /run /newroot/run
+
+    log "switch_root /dev/$USERDATA -> /sbin/init"
+    exec switch_root /newroot /sbin/init
+fi
+
+# ---------------------------------------------------------------------------
+# Rescue: stay in the initramfs with USB networking and a shell.
+# ---------------------------------------------------------------------------
+log "root mount failed, entering rescue"
+
+setup_usb_gadget() {
+    G=/sys/kernel/config/usb_gadget/beryl
+    mkdir -p "$G"
+    echo 0x1d6b > "$G/idVendor"
+    echo 0x0104 > "$G/idProduct"
+    echo 0x0100 > "$G/bcdDevice"
+    echo 0x0200 > "$G/bcdUSB"
+    echo 0x02 > "$G/bDeviceClass"
+
+    mkdir -p "$G/strings/0x409"
+    echo "beryl-initramfs" > "$G/strings/0x409/serialnumber"
+    echo "Redmi" > "$G/strings/0x409/manufacturer"
+    echo "Beryl Rescue" > "$G/strings/0x409/product"
+
+    mkdir -p "$G/configs/c.1/strings/0x409"
+    echo "CDC ECM" > "$G/configs/c.1/strings/0x409/configuration"
+    echo 500 > "$G/configs/c.1/MaxPower"
+
+    mkdir -p "$G/functions/ecm.usb0"
+    echo "02:11:22:33:44:55" > "$G/functions/ecm.usb0/dev_addr"
+    echo "02:11:22:33:44:56" > "$G/functions/ecm.usb0/host_addr"
+    [ -L "$G/configs/c.1/ecm.usb0" ] || ln -s "$G/functions/ecm.usb0" "$G/configs/c.1/"
+
+    i=0
+    while [ "$i" -lt 20 ]; do
+        UDC=$(ls /sys/class/udc 2>/dev/null | head -n 1)
+        [ -n "$UDC" ] && break
+        i=$((i + 1))
+        sleep 1
+    done
+    if [ -n "$UDC" ]; then
+        echo "" > "$G/UDC" 2>/dev/null || true
+        echo "$UDC" > "$G/UDC" && log "USB ECM bound to $UDC" || log "USB ECM bind failed"
+    else
+        log "no UDC found"
+    fi
+}
+
+setup_usb_gadget
+sleep 1
+mdev -s 2>/dev/null || true
+
+ip link set lo up 2>/dev/null || true
+ip link set usb0 up 2>/dev/null || true
+ip addr replace 172.16.42.1/24 dev usb0 2>/dev/null || true
+
+# No systemd here: keep the hardware watchdog alive ourselves.
+for wd in /dev/watchdog /dev/watchdog0; do
+    if [ -c "$wd" ]; then
+        watchdog -t 10 -T 20 "$wd" 2>/dev/null || true
+        break
+    fi
+done
+
+cat << 'EOF' > /tmp/udhcpd.conf
+start 172.16.42.2
+end 172.16.42.20
+interface usb0
+opt subnet 255.255.255.0
+opt lease 86400
+EOF
+udhcpd /tmp/udhcpd.conf 2>/dev/null || true
+telnetd -l /bin/sh -p 23 2>/dev/null || true
+log "rescue ready on 172.16.42.1 (telnet 23)"
+
+while true; do
+    sleep 60
+done
