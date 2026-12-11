@@ -24,8 +24,9 @@ macOS 上 `dtc`/`fdtdump` 可用 Homebrew 的 `dtc` 包；Linux 上用发行版�
 | 文件 | 是否入库 | 用途 |
 | --- | --- | --- |
 | `kernel/dts/stock_mt6855_beryl_simplefb.dts` | ✅ | path B 的 base DTS（反编译的原厂 simplefb DTB） |
-| `kernel/dts/fragments/` | ✅ | 已验证工作片段 |
-| `kernel/dts/live_mt6855_beryl.dts` | ✅ | 设备 live DT 的参考副本（path C 校验 fallback） |
+| `kernel/dts/fragments/` | ✅ | 已验证工作片段（path A/B 通用） |
+| `kernel/dts/fragments-base/` | ✅ | 先 source-merge 进 vendor_boot base 的片段（背光 dsi0 时钟桩） |
+| `kernel/dts/live_mt6855_beryl.dts` | ✅ | 设备 live DT 的参考副本（只读参考，不参与构建） |
 | `prebuilt/stock-dtbo_a.img` | ❌ gitignored | 原厂 `dtbo_a` 分区（MTK DT table，8 MiB），**必需** |
 | `prebuilt/vendor_boot-mainline.img` | ❌ gitignored | 原厂 `vendor_boot`，仅作恢复镜像 |
 | `work/recon/live-fdt.dtb` | ❌ gitignored | 从设备 dump 的 live DTB；没有时用 tracked 的 live DTS 编译 |
@@ -41,18 +42,37 @@ DTBO_IMAGE=$PWD/prebuilt/stock-dtbo_a.img \
   scripts/dtb/build-flashables.sh
 ```
 
-只重建 base-safe 的 `vendor_boot`（不生成 dtbo/runtime）：
+背光 DTB（vendor_boot 需要 dsi0 的 fixed-clock 桩）：
 
 ```sh
 DTBO_IMAGE=$PWD/prebuilt/stock-dtbo_a.img \
-  scripts/dtb/build-flashables.sh --skip-dtbo --skip-runtime
+  scripts/dtb/build-backlight.sh
+```
+
+`build-backlight.sh` 先用 `kernel/dts/fragments-base/backlight/dts.fragment`
+给 stock base 补 `mm_disp_dsi0`/`mm_dsi` fixed-clock，再调用
+`build-flashables.sh`：
+
+- **path B**（vendor_boot）：带时钟桩 + base-safe 工作片段；
+- **path A**（dtbo_a）：stock entry + `touch` + `backlight-panel`（DCS 背光/关屏、
+  `xiaomi,lk-handover`、禁用 `dispsys_config`）。
+
+`fragments-base/` 不能当普通 `--fragment` 用：`build-flashables.sh` 的 path B
+会先 `strip` 基座再分类，普通片段无法可靠地给已有的 dsi0 节点补时钟。
+`--base` 现在会真正传给 path B 的 `merge-dts.sh`（不再只用于分类）。
+
+只重建 base-safe 的 `vendor_boot`（不生成 dtbo）：
+
+```sh
+DTBO_IMAGE=$PWD/prebuilt/stock-dtbo_a.img \
+  scripts/dtb/build-flashables.sh --skip-dtbo
 ```
 
 只重建 `dtbo_a`：
 
 ```sh
 DTBO_IMAGE=$PWD/prebuilt/stock-dtbo_a.img \
-  scripts/dtb/build-flashables.sh --skip-vendor-boot --skip-runtime
+  scripts/dtb/build-flashables.sh --skip-vendor-boot
 ```
 
 常用参数：
@@ -65,7 +85,6 @@ DTBO_IMAGE=$PWD/prebuilt/stock-dtbo_a.img \
 --out-dir DIR          替换输出目录（默认 scripts/dtb/out）
 --skip-dtbo            不生成 path A
 --skip-vendor-boot     不生成 path B
---skip-runtime         不生成 path C
 ```
 
 ## 输出
@@ -79,7 +98,6 @@ DTBO_IMAGE=$PWD/prebuilt/stock-dtbo_a.img \
 | `vendor_boot-mainline-merged.img` | **path B**：base DTB + base-safe 片段；LK 之后仍会重新应用原厂 dtbo |
 | `dtbo_a-repacked-stock.img` | canary：原厂 entry 重新打包，不加片段（测试签名策略） |
 | `dtbo_a-canary-test.img` | canary：加一个测试节点（需要 `tests/test-fragment.dts`，可选） |
-| `runtime/beryl-runtime.dtbo` | **path C**：运行时 overlay；7.4.0-rc6 的 configfs 接口已移除，仅作备用 |
 | `vendor-boot/beryl-merged.dtb` | path B 实际嵌入的合并 DTB |
 
 ### 交付路径
@@ -89,8 +107,6 @@ DTBO_IMAGE=$PWD/prebuilt/stock-dtbo_a.img \
 - **path B**：`vendor_boot_a` 的 base DTB 里合并“base-safe”片段（pinctrl、
   scpsys、thermal、cpufreq、keys、usb-otg 等）。依赖 dtbo 节点/属性的片段
   （如 touch）会被 `classify-fragments.py` 排除，仍走 path A。
-- **path C**：生成一个 runtime overlay，仅用于调试；当前内核不支持 configfs
-  overlay 接口。
 
 当前真机验证组合：path B 的 `vendor_boot` + path A 的 `dtbo_a`。
 
@@ -124,7 +140,7 @@ MTK 签名；这台 LK-patched unlock 接受它，但如果刷入后无法启动
 &i2c0 {
 	focaltech@38 {
 		compatible = "focaltech,ft3519";
-		focaltech,x-max = <1057>;
+		reset-gpios = <&pio 3 1>;
 	};
 };
 ```
@@ -145,8 +161,7 @@ MTK 签名；这台 LK-patched unlock 接受它，但如果刷入后无法启动
 脚本自身会检查：
 
 - path A：原厂 entry 的节点/属性保持不变（只允许 `__fixups__` 等元数据增长）；
-- path B：vendor_boot 头、DT table、嵌入的 DTB 与 `beryl-merged.dtb` 逐字节一致；
-- path C：overlay 的所有目标 label/path 在 live DT 中存在。
+- path B：vendor_boot 头、DT table、嵌入的 DTB 与 `beryl-merged.dtb` 逐字节一致。
 
 手工核对：
 

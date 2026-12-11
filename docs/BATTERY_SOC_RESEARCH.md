@@ -1,7 +1,7 @@
 # MT6375 电量计（BM）与 SOC 方案研究
 
 > 目标机型：Xiaomi Redmi Note 14 5G（`beryl` / MT6855），mainline Linux 7.4.0-rc6
-> 当前驱动：`drivers/mt6375_batt/mt6375_beryl.c`（电压查表，误差约 10 个百分点）
+> 当前驱动：`drivers/power/supply/mt6375_beryl.c`（电压查表，误差约 10 个百分点）
 > 本文目标：给出可落地的、准确度可达 ±2~3% 的 SOC 读取方案
 
 ## 0. 引用约定与源码位置
@@ -23,7 +23,7 @@
 | **[DT-TABLE]** | `arch/arm64/boot/dts/mediatek/bat_setting/mt6855_battery_table_ext.dtsi`（**本机电池曲线**） |
 | **[DT-DIM2]** | `arch/arm64/boot/dts/mediatek/bat_setting/mt6855_battery_prop_dim2_ext.dtsi` |
 | **[DT-DTS]** | `arch/arm64/boot/dts/mediatek/mt6855.dts`（`&mtk_gauge` 节点） |
-| **[MAIN]** | 本仓库 `drivers/mt6375_batt/mt6375_beryl.c`、同目录 `README.md` |
+| **[MAIN]** | 本仓库 `drivers/power/supply/mt6375_beryl.c`（由 `kernel/patches/0025` 提供，内置） |
 
 ---
 
@@ -555,10 +555,10 @@ mainline 读不到 RTC spare（§2.5），两个可行办法：
 
 | 文件 | 改动 | 说明 |
 | --- | --- | --- |
-| `drivers/mt6375_batt/mt6375_beryl.c` | +400~600 行 | 上述 FG 层 + 表 + 引擎 |
-| `drivers/mt6375_batt/batt_table.h`（新） | ~4.5 k 常量 | 由 `scripts/gen_batt_table.py` 从 `[DT-TABLE]` 生成 |
+| `drivers/power/supply/mt6375_beryl.c` | +400~600 行 | 上述 FG 层 + 表 + 引擎 |
+| `drivers/power/supply/batt_table.h`（新） | ~4.5 k 常量 | 由 `scripts/gen_batt_table.py` 从 `[DT-TABLE]` 生成 |
 | `scripts/gen_batt_table.py`（新，可选） | ~60 行 | 解析 dtsi → C 数组，保证可追溯 |
-| `drivers/mt6375_batt/README.md` | 更新 | 删掉"capacity 是电压推导的"那段已知限制 |
+| `drivers/power/supply/README.md` | 更新 | 删掉"capacity 是电压推导的"那段已知限制 |
 | 其它 | 不改 | 不做 DT 绑定，不动 i2c 补丁 |
 
 ---

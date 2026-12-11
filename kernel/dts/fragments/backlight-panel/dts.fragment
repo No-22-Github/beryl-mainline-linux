@@ -7,18 +7,18 @@
  * dispsys_config status.  simpledrm, the LK framebuffer and touch are not
  * touched.
  *
- * HARD PREREQUISITE -- the base DTB must be the "KMS vendor_boot final2"
- * tree (work/kms/dts.fragment source-merged into vendor_boot, path B), which
- * provides:
+ * HARD PREREQUISITE -- the vendor_boot base DTB must include the dsi0 clock
+ * stubs from kernel/dts/fragments-base/backlight/dts.fragment:
  *   - clock-mm-disp-dsi0 / clock-mm-dsi fixed-clock stubs for dsi0's
  *     "engine"/"digital" clocks.  The pristine base points them at the
  *     vendor clock controller, which has no mainline driver, so mtk_dsi
  *     would defer forever and no backlight device would ever appear.
  *   - dsi0 clocks = <&mm_disp_dsi0_clk>, <&mm_dsi_clk>, <&mipi_tx_config0>;
  *     the D-PHY reference is the base's clk26m.
- * This fragment deliberately does not add clock nodes: adding root children
- * from an LK-applied overlay is unproven here and would collide with the
- * final2 stubs.
+ * scripts/dtb/build-backlight.sh builds that base and feeds this fragment to
+ * the dtbo path.  This fragment deliberately does not add clock nodes: adding
+ * root children from an LK-applied overlay is unproven and would collide with
+ * the base stubs.
  *
  * What it does:
  *   1. binds panel-o17-38-0c-0a to panel1@0 in LK-handover mode;

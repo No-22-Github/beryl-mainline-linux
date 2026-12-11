@@ -4,11 +4,13 @@
 #
 #   prebuilt/kernel/Image, Image.lz4, mt6855-xiaomi-beryl.dtb, kernel.config
 #   prebuilt/boot-mainline.img
-#   kernel/configs/mt6855_beryl_defconfig   (canonicalised .config)
+#   kernel/configs/mt6855_beryl_defconfig   (curated savedefconfig, minimal diff)
 #
 # The kernel source tree lives in the `mt6855-linux-src` Docker volume and is
 # built incrementally, so a config tweak only recompiles what it affects.
 # The tracked defconfig is the single source of truth for the configuration.
+# It is curated: do not auto-regenerate it with `make savedefconfig` (see the
+# comment above the install below).
 #
 # Usage: scripts/build_kernel.sh
 # Env:   JOBS=8              override parallelism (default: host CPU count)
@@ -56,8 +58,17 @@ fi
     exit 1
 }
 
-install -m644 /config .config
-make olddefconfig
+# Keep the curated defconfig.  `make savedefconfig` looks tempting but its
+# "equal to default" logic drops CONFIG_INET/UNIX/IPV6 and the thermal stack
+# once unrelated module options are pruned; that silently disables networking
+# and LVTS.  Update the tracked file by hand (or re-add those symbols).
+install -m644 /config arch/arm64/configs/mt6855_beryl_defconfig
+
+# scripts/setlocalversion appends "+" unless the LOCALVERSION variable is set.
+# CONFIG_LOCALVERSION="-beryl" already supplies the suffix; exporting an empty
+# LOCALVERSION keeps the release string stable at 7.4.0-rc6-beryl.
+export LOCALVERSION=
+make mt6855_beryl_defconfig
 make -j"$JOBS" Image dtbs
 echo "== built:"
 ls -lh arch/arm64/boot/Image arch/arm64/boot/dts/mediatek/mt6855-xiaomi-beryl.dtb
@@ -76,9 +87,6 @@ docker cp "$CID":/src/linux/arch/arm64/boot/dts/mediatek/mt6855-xiaomi-beryl.dtb
 docker cp "$CID":/src/linux/.config "$out/kernel.config"
 docker rm -f "$CID" >/dev/null 2>&1 || true
 trap - EXIT
-
-# keep the tracked defconfig equal to the .config that was actually built
-cp "$out/kernel.config" "$REPO/kernel/configs/mt6855_beryl_defconfig"
 
 echo "== compressing =="
 lz4 -l -9 -f "$out/Image" "$out/Image.lz4"

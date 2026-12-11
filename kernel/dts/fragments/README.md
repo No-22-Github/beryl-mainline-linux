@@ -30,9 +30,15 @@
 | `cpufreq/dts.fragment` | `&performance` | path B | 选择 MT6855 variant；频率表来自 LK 写入 CSRAM 的 LUT，OPP 只作板级上限文档 |
 | `keys/dts.fragment` | `&keypad` | path B | AP KPD 兼容串；VOL-DOWN 走 KPD，POWER/VOL-UP 由 `mt6363_keys` 模块处理 |
 | `usb-otg/dts.fragment` | `&usb` | path B | `dr_mode = "otg"`、`role-switch-default-mode = "peripheral"`；配合 MUSB/TCPC 补丁 |
-| `touch/dts.fragment` | `&i2c0`, `&pio` | path A（dtbo） | FocalTech FT3519T：compatible、reset GPIO、`x-max = <1057>`、MT6369 VTP regulator 节点；已验证镜像走 dtbo_a |
+| `touch/dts.fragment` | `&i2c0`, `&pio` | path A（dtbo） | FocalTech FT3519T：compatible、reset GPIO、MT6369 VTP regulator 节点；无软件坐标校准 |
+| `backlight-panel/dts.fragment` | `&dsi0`, `panel1@0`, `&dispsys_config` | path A（dtbo） | DCS 背光/关屏；`xiaomi,lk-handover`；依赖 `fragments-base/backlight` 的 dsi0 时钟桩 |
 
-KMS/DSI/panel 的片段已移到 `kernel/dts/fragments-wip/kms/`，不能放进工作集。
+`kernel/dts/fragments-base/backlight/dts.fragment` 不是普通片段：它由
+`scripts/dtb/build-backlight.sh` 先 source-merge 进 vendor_boot base，再交给
+`build-flashables.sh`。这样 dsi0 的 `engine`/`digital` 时钟在 base 里，而
+`backlight-panel`（覆盖 stock panel/dispsys 属性）留在 dtbo_a。
+
+KMS/DSI 的完整实验片段仍在 `kernel/dts/fragments-wip/kms/`，不要放进工作集。
 
 `build-flashables.sh` 会自动把片段分类：
 
@@ -43,8 +49,8 @@ KMS/DSI/panel 的片段已移到 `kernel/dts/fragments-wip/kms/`，不能放进�
 
 当前真机验证过的组合是：
 
-- **vendor_boot**：`pinctrl` + `scpsys` + `thermal` + `cpufreq` + `keys` + `usb-otg`；
-- **dtbo_a**：`touch`（FocalTech + VTP + x-max）。
+- **vendor_boot**：`fragments-base/backlight`（时钟桩）+ `pinctrl` + `scpsys` + `thermal` + `cpufreq` + `keys` + `usb-otg`；
+- **dtbo_a**：`touch`（FocalTech + VTP）+ `backlight-panel`（DCS 背光/关屏）。
 
 `kms` 片段不在其中。不要直接把 `fragments-wip/` 的内容加到默认构建。
 

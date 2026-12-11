@@ -12,30 +12,31 @@
 systemd、USB SSH、Wi-Fi STA、Docker、RTC/看门狗/zram/NTP、触摸、按键、
 cpufreq、温度传感器都工作；Orbital 用 simpledrm + Qt 软件渲染也能跑。
 
-**还不是一台完整的手机**：没有硬件背光/亮度调节，没有 KMS/DRM 面板
-（DSI/panel 仍由 LK 留下的状态驱动），没有 GPU、蓝牙、音频、摄像头、
-传感器、GNSS、红外和蜂窝。屏幕“关屏”目前是软件黑屏，不是面板断电。
+**还不是一台完整的手机**：没有 KMS/DRM 面板（DSI/panel 仍由 LK 留下的状态
+驱动），没有 GPU、蓝牙、音频、摄像头、传感器、GNSS、红外和蜂窝。背光/亮度
+已通过 LK DSI handover 工作（DCS `0x51/0x53`），关屏用 DCS `0x28/0x10`。
 
 ## 2. 已验证可用
 
 | 子系统 | 状态 | 验证方式 / 备注 |
 | --- | --- | --- |
-| 启动 / systemd | ✅ | 标准 initramfs → `switch_root /sbin/init`；`systemctl is-system-running` = `running`，`systemctl --failed` 为空 |
+| 启动 / systemd | ✅ | 标准 initramfs → `switch_root /sbin/init`；`systemctl is-system-running` = `running`，`systemctl --failed` 为空；冷启动约 9–10 s（kernel ~0.9 s，userspace ~7–9 s），`systemd-modules-load` ~2.2 s |
 | CPU / 内存 | ✅ | 8 核（6×A55 + 2×A78），PSCI SMP，7.3 GiB 可用 |
 | cpufreq | ✅ | `policy0`（A55）500 MHz–2.0 GHz，`policy6`（A78）500 MHz–2.2 GHz；`schedutil` 默认，`performance` 可切换；LUT 按板级上限裁剪 |
 | 电源域 (scpsys) | ✅ | `mtk-pm-domains` 注册 DISP/MM_INFRA/MFG1/MFG2；CONN/UFS 不被 gate |
 | 温度传感器 (LVTS) | ✅ | 22 个 thermal zone，`cpu_big1`/`cpu_little1`/`gpu1` 等可读；调试用 `CONFIG_MTK_LVTS_THERMAL_DEBUGFS=y` |
 | 电源 / 音量键 | ✅ | VOL-DOWN 走 AP `mtk-kpd`；VOL-UP / POWER 走 PMIC `mt6363_keys` 模块（25 ms 轮询）；`evtest` 可见 `KEY_VOLUMEUP`/`KEY_VOLUMEDOWN`/`KEY_POWER` |
-| 触摸屏 | ✅ | FocalTech FT3519T，I2C0 `0x38`，chip id `0x5452`，MT-B 10 槽；`/dev/input/event2`；X 方向按 `focaltech,x-max = <1057>` 拉伸到 1080；重启后无需服务/重新绑定 |
+| 触摸屏 | ✅ | FocalTech FT3519T，I2C0 `0x38`，chip id `0x5452`，MT-B 10 槽；`/dev/input/event2`；原生控制器坐标（无软件校准）；重启后无需服务/重新绑定 |
 | USB CDC-ECM / SSH | ✅ | `usb0` = `172.16.42.1/24`，`ssh root@172.16.42.1` 稳定 |
 | Wi-Fi STA | ✅ | MT6631/CONNAC，`wlan0` 由 NetworkManager + wpa_supplicant(nl80211) 管理，2.4/5 GHz |
 | Wi-Fi AP | 🚧 | 只能在独立的 `ap0` netdev 上做 AP；`wlan0` 原地 AP 会失败。AP-only 可用（`AP-ENABLED`），**不支持 STA+AP 并发**（连上 STA 后驱动会 `STOP_AP`） |
 | Docker | ✅ | `docker.io` 26 + containerd/runc，overlay2，cgroup v2，nftables/iptables；108 GB ext4 userdata |
 | 硬件 RTC | ✅ | MT6685，`rtc0`，读/设时间；`beryl-hwclock.service` 关机保存；依赖 `softdep mt6685_rtc pre: wmt_drv` |
 | 看门狗 / zram / NTP | ✅ | systemd 持有 `/dev/watchdog0`，15 s；zram0 zstd；timesyncd |
-| 控制台显示 | ✅ | `simpledrm` + `fbcon`，1080×2400，stride 4352；无 KMS、无硬件背光 |
+| 控制台显示 | ✅ | `simpledrm` + `fbcon`，1080×2400；无 KMS；当前 LK DSI 流为 60 Hz |
+| 硬件背光 / 亮度 | ✅ | DCS `0x51/0x53` 经 LK DSI handover；`/sys/class/backlight/o17-38-0c-0a`，0..4095（最小 16）；`bl_power` = `0x28/0x10` 关屏、`0x11/0x29` 唤醒；Orbital 亮度滑条可用 |
 | Orbital | ✅ | `linuxfb` + `QT_QUICK_BACKEND=software`，simpledrm；触摸和软键盘可用；空闲时 CPU 约 2% |
-| 软件关屏 | ✅ | `beryl-screen off/on/orbital`：停 console/getty、解绑 fbcon、清空 framebuffer；AMOLED 黑像素即熄灭，触摸/按键仍工作 |
+| 软件关屏 | ✅ | `beryl-screen off/on/orbital` 仍是兜底；有背光时用 `bl_power` / Orbital 的 screen off 做真 DCS 关屏 |
 
 ## 3. 部分可用 / 有前提
 
@@ -50,13 +51,17 @@ cpufreq、温度传感器都工作；Orbital 用 simpledrm + Qt 软件渲染也�
 
 ### 3.2 显示 / 亮度
 
-- 当前显示的像素是 LK 初始化好的 DSI 视频流，内核只通过 `simpledrm`
-  映射 framebuffer；没有 `mediatek-drm`、没有 panel 驱动、没有
-  `/sys/class/backlight`。
-- 亮度**不可调**：Orbital 的亮度滑条依赖 `/sys/class/backlight`，当前没有这个
-  设备；只能用 `beryl-screen off` 做软件黑屏，不能真正调 AMOLED 背光。
-- 面板是 Samsung `S6E8FC3X01`（LK 名 `s6e8fc3`），1080×2400，4 lane；
-  LK 保持 DSC 开启，主线 `mtk_dsi` 没有 DSC 支持。
+- 当前显示的像素仍来自 LK 初始化好的 DSI 视频流，内核用 `simpledrm` 映射
+  framebuffer；没有 `mediatek-drm` KMS。
+- 硬件背光已可用：`kernel/patches/0024` 的面板驱动在 `xiaomi,lk-handover`
+  模式下不重配 DSI，只通过 DSI VM command engine 发 DCS `0x51/0x53`，
+  注册 `/sys/class/backlight/o17-38-0c-0a`（0..4095，最小 16）。
+  `bl_power=1` 发 `0x28/0x10` 真关屏，`0` 发 `0x11/0x29` 唤醒。
+- 暖重启后 DDIC 可能仍处于 DCS sleep：驱动 probe 时按 `screen_on=false`
+  处理，第一次 backlight 更新会重发 `0x11/0x29`（dmesg 里可见
+  `panel-o17-38-0c-0a ... wake DDIC (0x11/0x29)`）。
+- 没有 DRM DPMS；面板是 Samsung `S6E8FC3X01`（LK 名 `s6e8fc3`），
+  1080×2400，4 lane，LK 保持 DSC 开启，主线 `mtk_dsi` 没有 DSC 支持。
 
 ### 3.3 RTC
 
@@ -67,8 +72,8 @@ cpufreq、温度传感器都工作；Orbital 用 simpledrm + Qt 软件渲染也�
 
 | 功能 | 状态 | 原因 / 结论 |
 | --- | --- | --- |
-| 硬件背光 / 亮度 | ⛔ | 背光是 panel 内部的 DCS `0x51` 命令；panel 未绑定、DSI 命令通道不可用。仅注册 panel + 强制 MMSYS DSI gate 的尝试导致 DCS 写入 `-ENODEV`，强行开 gate 会把 LK 的画面打成绿色条纹 |
-| KMS/DRM 面板 | ⛔ | 在 LK 已初始化的 DSC 视频流上重配 DSI PHY / 重新初始化 panel 会整机硬挂（USB/Wi-Fi 全断）。需要冷启动时由内核自己初始化 DSI，或先实现 DSC；当前保留 `simpledrm` |
+| KMS/DRM 面板 | ⛔ | 背光已通过 LK handover 工作，但完整 KMS 仍不可用：LK 保持 DSC，mainline `mtk_dsi` 没有 DSC；重配 DSI/PHY 会整机硬挂。当前保留 `simpledrm` |
+| 90/120 Hz | ⛔ | 面板支持 60/90/120（vendor mode 表）；当前 LK DSI 是 60 Hz（VFP 2452）。切 90/120 需要 KMS/FFC 和更高链路（或 DSC） |
 | GPU (PowerVR BXM-8-256) | ⛔ | BVNC `35.3.408.101`；上游 `drm/imagination` 需要未公开的 `powervr/rogue_35.3.408.101_v1.fw`；OTA 里的 `rgx.fw` 是闭源 DDK 25.1 格式，FWIF ABI 不兼容。公开 vendor DDK KM 移植是数周–数月工程，已暂停 |
 | 蓝牙 | ❌ | `btif_drv` 已有，缺 HCI（`stpbt`/`hci_mtk`）+ BT 固件 |
 | 音频（扬声器/听筒/耳机/麦克风） | ❌ | 缺 ASoC machine/codec、MT6369 accdet |
@@ -85,16 +90,20 @@ cpufreq、温度传感器都工作；Orbital 用 simpledrm + Qt 软件渲染也�
 
 ### 5.1 内核
 
-- `kernel/patches/0001`–`0018` 是当前工作系列，`scripts/prepare_kernel_tree.sh`
-  会按文件名顺序全部应用；已在干净的 base 树上验证 18 个补丁可依次应用。
+- `kernel/patches/0001`–`0025` 是当前工作系列，`scripts/prepare_kernel_tree.sh`
+  会按文件名顺序全部应用；已在干净的 base 树上验证 25 个补丁可依次应用。
 - `kernel/configs/mt6855_beryl_defconfig` 已从 base 重置，只打开验证过的
   符号：`ARM_MEDIATEK_CPUFREQ_HW`、`KEYBOARD_MTK_KPD`、`PINCTRL_MT6855`、
   `GPIO_SHARED_PROXY`、`MTK_LVTS_THERMAL_DEBUGFS`、
   `TOUCHSCREEN_FOCALTECH_FT3519`、`TYPEC_TCPCI`、`TYPEC_TCPCI_MT6375`、
-  `USB_MUSB_DUAL_ROLE`（`USB_MUSB_GADGET` 关闭）。Goodix、panel、KMS 等
-  WIP 选项不再默认打开。
+  `USB_MUSB_DUAL_ROLE`（`USB_MUSB_GADGET` 关闭）、内置电池
+  `BATTERY_MT6375_BERYL`，以及背光所需的
+  `DRM_MEDIATEK`/`MTK_MMSYS`/`DRM_PANEL`/`DRM_MIPI_DSI`/`PHY_MTK_MIPI_DSI`/
+  `DRM_PANEL_O17_38_0C_0A`/`BACKLIGHT_CLASS_DEVICE`（全部 `=y`）。
+  完整 KMS/DSC 的 WIP 选项仍不默认打开。
 - 注意：`build_kernel.sh` 只生成 `boot_a` 用的 kernel Image；**运行时 DTB
-  不在 boot image 里**，由 `scripts/dtb/build-flashables.sh` 生成的
+  不在 boot image 里**，由 `scripts/dtb/build-flashables.sh`（普通）或
+  `scripts/dtb/build-backlight.sh`（dsi0 时钟桩 + 背光 dtbo）生成的
   `vendor_boot`/`dtbo_a` 提供。
 
 ### 5.2 Out-of-tree 模块
@@ -104,8 +113,12 @@ cpufreq、温度传感器都工作；Orbital 用 simpledrm + Qt 软件渲染也�
 | `mt6363_keys.ko` | `scripts/build_mt6363_keys.sh` | PMIC POWER / VOL-UP 轮询按键 |
 | `mt6369_vtp.ko` | `scripts/build_mt6369_vtp.sh` | MT6369 VTP 3.0 V regulator（触摸供电） |
 | Wi-Fi / WMT 系列 | `scripts/build_wifi_modules.sh` | MT6631 STA |
-| `mt6375_beryl.ko` | `scripts/build_battery_module.sh` | 电池/充电 |
 | `mt6685_rtc.ko` | `scripts/build_rtc_module.sh` | 硬件 RTC |
+
+电池/充电已内核化：`kernel/patches/0025` 把 MT6375 驱动放进
+`drivers/power/supply/mt6375_beryl.c`，`CONFIG_BATTERY_MT6375_BERYL=y`，
+启动早期就能看到 `/sys/class/power_supply/battery`。硬件/寄存器说明见
+`docs/MT6375_BATTERY.md`。
 
 `mt6363_keys` 和 `mt6369_vtp` 的 `modules-load.d`/`modprobe.d` 已放进
 `rootfs/debian13`；`mt6369_vtp` 通过 `MODULE_SOFTDEP("pre: wmt_drv")`
@@ -123,8 +136,7 @@ thermal、scpsys、usb-otg、touch）。KMS/显示片段已移到
 
 - **path A**：`dtbo_a` = 原厂 dtbo entry + 追加片段；
 - **path B**：`vendor_boot_a` = base DTB + base-safe 片段（LK 之后仍会
-  重新应用原厂 `dtbo_a`）；
-- **path C**：运行时 overlay（当前内核的 configfs 接口已移除，仅作备用）。
+  重新应用原厂 `dtbo_a`）。
 
 构建前需要本机的原厂镜像（gitignored，不在仓库）：
 
@@ -153,11 +165,10 @@ DSC、背光 handover 和 Goodix 的实验补丁。它们**不会被
 ### 6.1 构建
 
 ```sh
-scripts/prepare_kernel_tree.sh   # 一次性：base + 0001–0018 + DTS
+scripts/prepare_kernel_tree.sh   # 一次性：base + 0001–0025 + DTS
 scripts/build_kernel.sh          # Image -> prebuilt/boot-mainline.img
 scripts/build_initramfs.sh       # -> prebuilt/init_boot-linux.img
 scripts/build_wifi_modules.sh
-scripts/build_battery_module.sh
 scripts/build_rtc_module.sh
 scripts/build_mt6363_keys.sh
 scripts/build_mt6369_vtp.sh
@@ -165,6 +176,15 @@ rootfs/debian13/build_debian.sh  # -> prebuilt/userdata-debian.img
 ```
 
 ### 6.2 运行时 DTB
+
+当前显示/背光组合（dsi0 时钟桩 + `backlight-panel`）：
+
+```sh
+DTBO_IMAGE=$PWD/prebuilt/stock-dtbo_a.img \
+  scripts/dtb/build-backlight.sh
+```
+
+普通非显示 DTB 改动：
 
 ```sh
 DTBO_IMAGE=$PWD/prebuilt/stock-dtbo_a.img \
@@ -175,7 +195,7 @@ DTBO_IMAGE=$PWD/prebuilt/stock-dtbo_a.img \
 
 ```sh
 DTBO_IMAGE=$PWD/prebuilt/stock-dtbo_a.img \
-  scripts/dtb/build-flashables.sh --skip-dtbo --skip-runtime
+  scripts/dtb/build-flashables.sh --skip-dtbo
 ```
 
 ### 6.3 刷机（只碰安全分区）

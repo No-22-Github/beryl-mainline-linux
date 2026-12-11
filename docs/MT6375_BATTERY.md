@@ -1,7 +1,10 @@
-# MT6375 battery / charger driver (out-of-tree)
+# MT6375 battery / charger (beryl)
 
-Bring-up driver for the **MediaTek MT6375** companion PMIC on the Redmi Note 14 5G
-(`beryl`, MT6855), for mainline Linux `7.4.0-rc6`.
+The driver is **in-tree** since 2026-12-11:
+`kernel/patches/0025-power-supply-mt6375-beryl-battery.patch` adds
+`drivers/power/supply/mt6375_beryl.c`; `CONFIG_BATTERY_MT6375_BERYL=y` builds
+it in. There is no module, no `modules-load.d` entry and no separate build
+step any more.
 
 It provides:
 
@@ -35,15 +38,16 @@ Two mainline gaps had to be filled:
 
 1. **No MT6855 clock driver.** `main`/`dma` clocks referenced by the DT node never
    resolve, so `i2c-mt65xx` deferred forever. Fixed by
-   [`kernel/patches/0002-i2c-mt65xx-mt6855-support.patch`](../../kernel/patches/0002-i2c-mt65xx-mt6855-support.patch):
+   [`kernel/patches/0002-i2c-mt65xx-mt6855-support.patch`](../kernel/patches/0002-i2c-mt65xx-mt6855-support.patch):
    match `mediatek,mt6983-i2c` with the `mt8188` register layout and fall back to
    a fixed 26 MHz source when the clocks are missing.
 2. **`fw_devlink` dependency cycle.** The DT node has children (`auxadc`,
    `mtk-gauge`) that reference the parent, and a spurious supplier link to
-   `usb-phy@11e40000`; the client ends up parked with `waiting_for_supplier`
-   forever. Instead of fighting that, this module grabs the adapter of
-   `i2c@11b20000` directly and issues transfers itself — no `i2c_client` binding
-   required.
+   `usb-phy@11e40000`; an i2c client ends up parked with `waiting_for_supplier`.
+   The driver therefore grabs the adapter of `i2c@11b20000` directly and issues
+   transfers itself — no `i2c_client` binding. `fw_devlink=permissive` in the
+   vendor_boot cmdline additionally avoids the 10 s deferred-probe stall, so the
+   battery appears ~0.5 s after boot.
 
 ## Register notes
 
@@ -79,31 +83,14 @@ ADC (one-shot conversion):
 
 Running the real MTK gauge would need the gauge firmware/algorithm
 (`mtk_battery_algo` + NVRAM calibration) which is a much larger port; the OCV
-estimate was chosen deliberately for a first usable result.
-
-## Build
-
-```bash
-# KDIR = a built mainline tree with the 0002 i2c patch applied
-make -C "$KDIR" M="$(pwd)" ARCH=arm64 modules
-```
-
-## Install on the phone
-
-```bash
-K=$(ssh root@172.16.42.1 uname -r)
-scp mt6375_beryl.ko "root@172.16.42.1:/lib/modules/$K/extra/"
-ssh root@172.16.42.1 "depmod -a $K && modprobe mt6375_beryl"
-```
-
-The module defers its own probe (retrying for ~30 s) because the i2c controller
-probes several seconds after module load, so it is safe to load early through
-`/etc/modules-load.d/beryl-battery.conf`.
+estimate was chosen deliberately for a first usable result. See
+[`BATTERY_SOC_RESEARCH.md`](BATTERY_SOC_RESEARCH.md) for the full research.
 
 ## Verify
 
 ```bash
 cat /sys/class/power_supply/battery/{status,capacity,voltage_now,current_now,temp}
+lsmod | grep mt6375          # must be empty: the driver is built in
 # stop charging
 echo 0 > /sys/devices/platform/mt6375-battery/charge_enable
 # resume
@@ -112,3 +99,13 @@ echo 1 > /sys/devices/platform/mt6375-battery/charge_enable
 
 Measured on hardware: `4360 mV / ~30 mA / 23 °C`, `CHG_EN` toggling dropped
 `IBAT` from ~25 mA to ~2 mA within 2 s.
+
+## Rebuild / update the driver
+
+Edit the source inside the patch series (not the Docker volume), then:
+
+```bash
+scripts/prepare_kernel_tree.sh   # re-applies 0001–0025 as local commits
+scripts/build_kernel.sh          # -> prebuilt/boot-mainline.img
+fastboot flash boot_a prebuilt/boot-mainline.img
+```

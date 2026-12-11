@@ -32,9 +32,14 @@ Three things are non-obvious:
   image from the gitignored `*.nmconnection` file before flashing.
 - Never commit real Wi-Fi credentials (`*.nmconnection` is gitignored; only the
   `.example` belongs in git) or `prebuilt/` artifacts.
-- Do not remove `clk_ignore_unused` / `pd_ignore_unused`, the framebuffer
-  `nomap` reservation, the T-PHY sequence or the i2c 26 MHz fallback until the
-  replacement drivers in `docs/TECH_DEBT.md` §8 exist.
+- Do not remove `clk_ignore_unused` / `pd_ignore_unused`, `fw_devlink=permissive`,
+  the framebuffer `nomap` reservation, the T-PHY sequence or the i2c 26 MHz
+  fallback until the replacement drivers in `docs/TECH_DEBT.md` §8 exist.
+  Without `fw_devlink=permissive` every clock consumer waits for the 10 s
+  deferred-probe timeout, which alone delayed boot and WMT by ~10 s.
+- Backlight/screen off use the LK DSI handover (`xiaomi,lk-handover` + VM
+  command engine); never force the DISP/DSI gates or re-enable `dispsys_config`
+  in that configuration.
 - The initramfs normal path must not keep `/dev/watchdog` open; systemd needs it.
 - Commit only when the user asks. Use `subsystem: short summary` messages
   (existing history is English, e.g. `systemd: ...`, `battery: ...`).
@@ -48,13 +53,15 @@ scripts/prepare_kernel_tree.sh   # once per volume: base + patches + DTS
 scripts/build_kernel.sh          # Image/DTB -> prebuilt/boot-mainline.img
 scripts/build_initramfs.sh       # -> prebuilt/init_boot-linux.img
 scripts/build_wifi_modules.sh    # CONNAC/WMT -> prebuilt/modules
-scripts/build_battery_module.sh  # mt6375_beryl.ko
 scripts/build_rtc_module.sh      # mt6685_rtc.ko
 scripts/build_mt6363_keys.sh     # mt6363_keys.ko
 scripts/build_mt6369_vtp.sh      # mt6369_vtp.ko
 scripts/fetch_docker_cli.sh      # once: prebuilt/docker-cli/docker
 rootfs/debian13/build_debian.sh  # -> prebuilt/userdata-debian.img
 ```
+
+The MT6375 battery/charger is built into the kernel (`kernel/patches/0025`,
+`CONFIG_BATTERY_MT6375_BERYL=y`); there is no battery module to build.
 
 Runtime DTB (after changing `kernel/dts/fragments/`; needs a stock `dtbo_a`
 image, see `scripts/dtb/README.md`):
@@ -63,13 +70,19 @@ image, see `scripts/dtb/README.md`):
 DTBO_IMAGE=$PWD/prebuilt/stock-dtbo_a.img scripts/dtb/build-flashables.sh
 ```
 
+For the current display/backlight setup (dsi0 clock stubs + DCS panel
+fragment) use `scripts/dtb/build-backlight.sh` instead; it builds the
+vendor_boot base with `fragments-base/backlight` and the dtbo with
+`fragments/backlight-panel`.
+
 All builds run natively in arm64 Docker (`mt6855-kbuild:bookworm`). Do not
 suggest cross-compiling or remote builders. When copying multi-MB artifacts from
 a container to the macOS bind mount, use `docker cp` — plain `cp` can fail with
 `error deallocating ... Invalid argument`.
 
-The tracked `kernel/configs/mt6855_beryl_defconfig` is the source of truth;
-`build_kernel.sh` re-syncs it after building.
+The tracked `kernel/configs/mt6855_beryl_defconfig` is the source of truth.
+It is a curated savedefconfig; do not auto-regenerate it in the build script
+(see the `CONFIG_INET`/thermal note in `build_kernel.sh`).
 
 ## Deploy and verify
 
@@ -102,12 +115,14 @@ ping -c1 223.5.5.5
 
 ## Repository map
 
-- `kernel/patches/` — working series `0001`–`0018`; `wip/` is display/KMS/
-  backlight/Goodix work that is **not** applied.
+- `kernel/patches/` — working series `0001`–`0025`; `wip/` is KMS/DSC/
+  Goodix work that is **not** applied.
 - `kernel/configs/` — defconfig; `kernel/dts/` — stock simplefb DTS, live DT
-  reference, `fragments/` (working) and `fragments-wip/`.
-- `drivers/` — out-of-tree: `wlan_gen4m` (+ WMT/BTIF/shim), `mt6375_batt`,
-  `mt6363_keys`, `mt6369_vtp`, `mt6685_rtc`.
+  reference, `fragments/` (working), `fragments-base/` (source-merged into the
+  vendor_boot base) and `fragments-wip/`.
+- `drivers/` — out-of-tree: `wlan_gen4m` (+ WMT/BTIF/shim),
+  `mt6363_keys`, `mt6369_vtp`, `mt6685_rtc` (the battery/charger now lives
+  in-tree in `kernel/patches/0025`).
 - `rootfs/initramfs/init` — busybox init (mount/switch_root + rescue path).
 - `rootfs/debian13/` — rootfs Dockerfile, build script, systemd units/NM config.
 - `scripts/` — build/deploy helpers (all idempotent); `scripts/dtb/` builds
@@ -125,12 +140,18 @@ ping -c1 223.5.5.5
   `echo 0xFF:0x2f > /proc/net/wlan/dbgLevel` (default is quiet `0x03`).
 - RTC depends on `wmt_drv` having initialised the PMIF; `softdep mt6685_rtc pre:
   wmt_drv` is intentional. The same applies to `mt6363_keys` and `mt6369_vtp`.
+- Battery is built in: `/sys/class/power_supply/battery` must exist before
+  userspace (no `mt6375_beryl.ko` module any more).
 - Touch: `dmesg | grep -i ft3519`, `i2cdetect -y 0` should show `0x38` as `UU`;
   no service/rebind is needed. It uses `/dev/input/event2`.
 - Keys: VOL-DOWN is `mtk-kpd`; VOL-UP/POWER are polled by `mt6363_keys`.
   Use `evtest` and do not confuse a POWER shutdown with a crash.
-- Screen off is software-only: `beryl-screen off` / `beryl-screen on`.
-  Do not expect `/sys/class/backlight`.
+- Screen off: write `1` to `/sys/class/backlight/o17-38-0c-0a/bl_power`
+  (DCS `0x28/0x10`); wake with `0` (`0x11/0x29`).  `beryl-screen off` is the
+  software-blackout fallback.
+- Backlight: `/sys/class/backlight/o17-38-0c-0a` (`brightness` 0..4095 with a
+  floor of 16, `bl_power` 0 = on / non-zero = DCS off).  DRM DPMS is not
+  available with `simpledrm`.
 - If systemd thinks it runs in a container (console-getty fights tty1,
   zram-generator skips), check that `/.dockerenv` was removed from the image.
 - If USB SSH dies after a rootfs change, check `beryl-usb-gadget.service`,

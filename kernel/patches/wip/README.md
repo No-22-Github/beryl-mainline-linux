@@ -1,28 +1,30 @@
 # WIP 显示 / 背光 / Goodix 补丁（不要默认应用）
 
-这里的补丁来自 2026-12 的显示链路探索，**不会被**
-`scripts/prepare_kernel_tree.sh` 应用：脚本只匹配 `kernel/patches/*.patch`，
-不会递归进入 `wip/`。
+这里的补丁来自 2026-12 的显示链路探索。**背光/DSI handover 已经晋升**到
+`kernel/patches/0022–0024`，由 `scripts/prepare_kernel_tree.sh` 正常应用；
+本目录只保留仍未并入工作系列的 KMS/DSC 实验。
 
-它们和 `kernel/patches/0001–0018` 的工作系列**不能混用**：部分补丁修改同一批
-DRM/MMSYS 文件，且依赖额外的 DTS 片段和实验性 config。正确用法是单独复制到
-一个临时内核树里做实验，不要留在生产树里。
+晋升的补丁：
+- `0022-phy-mipi-dsi-add-mt6855.patch`（原 `001-phy-*`）
+- `0023-drm-mediatek-mt6855-dsi-lk-handover.patch`（原 `work/kms/patches/0006`
+  + `0002-...lk-handover-vm-cmd`，DSI_EN 检查放宽为 DSI_START）
+- `0024-drm-panel-o17-backlight.patch`（原 `002-...panel` +
+  `0001-...backlight-handover`，含最小亮度 floor）
+
+这些补丁和 `kernel/patches/0001–0021` 一样由 `prepare_kernel_tree.sh` 应用。
+下面的 KMS/DSC 实验仍**不能**混入生产树：它们修改同一批 DRM/MMSYS 文件，
+且需要额外的 DTS 片段和实验 config。
 
 ## 补丁清单
 
 | 补丁 | 内容 | 实验结果 |
 | --- | --- | --- |
-| `001-phy-mipi-dsi-add-mt6855.patch` | 给 `phy-mtk-mipi-dsi` 加 MT6855 | 能编译；单独使用不足以点亮 |
-| `002-drm-panel-add-o17-38-0c-0a.patch` | Samsung S6E8FC3X01 / `o17_38_0c_0a` panel 驱动 | panel 能 probe 并注册 `/sys/class/backlight`；但在 LK 已有的 DSI 流上，DCS `0x51`/`0x28` 写入返回 `-ENODEV`，亮度不可控 |
-| `0001-soc-mediatek-mmsys-add-mt6855.patch` | MMSYS 平台数据 | KMS 系列的一部分 |
+| `0001-soc-mediatek-mmsys-add-mt6855.patch` | MMSYS 平台数据 | KMS 系列的一部分（work/kms） |
 | `0002-soc-mediatek-mutex-add-mt6855.patch` | MUTEX 平台数据 | 同上 |
 | `0003-drm-mediatek-add-mt6855-mmsys-ddp.patch` | mediatek-drm 的 MT6855 DDP 表 | 同上 |
 | `0004-drm-mediatek-ovl-add-mt6855.patch` | OVL 支持 | 同上 |
 | `0005-drm-mediatek-rdma-add-mt6855.patch` | RDMA 支持 | 同上 |
-| `0006-drm-mediatek-dsi-add-mt6855.patch` | DSI encoder 支持 | 完整 modeset 会重配 DSI/PHY，在 LK 的 live DSC 流上整机硬挂（USB/Wi-Fi 全断） |
 | `0001-drm-panel-o17-align-init-with-lk-dsc-off.patch` | 让 panel init 对齐 LK 的 DSC 关闭状态 | 实验性；未解决 DSC 根因 |
-| `0001-drm-panel-o17-backlight-handover-screen-off.patch` | panel handover + 背光/关屏 | 注册了 backlight，但 DCS 写入失败；不能用于生产 |
-| `0002-drm-mediatek-mtk-dsi-lk-handover-vm-cmd.patch` | 尝试复用 LK 的 DSI 流发 VM 命令 | `DSI_EN` 检查失败，写命令返回 `-ENODEV` |
 | `0002-drm-mediatek-mtk-dsi-quiesce-before-phy-and-bound-irq.patch` | PHY 重配前 quiesce + 有界 DSI_BUSY IRQ | 降低挂死概率，但仍会挂 |
 | `0003-soc-mediatek-mmsys-mt6855-enable-disp-gates.patch` | 强制打开 DISP/DSI gate | 把 LK 的画面打成绿色条纹；重启恢复 |
 | `0004-drm-mediatek-mtk-dsi-mt6855-no-shadow-bypass.patch` | DSI shadow 绕过实验 | 未解决问题 |
@@ -31,10 +33,11 @@ DRM/MMSYS 文件，且依赖额外的 DTS 片段和实验性 config。正确用�
 
 ## 根因
 
-面板是 Samsung `S6E8FC3X01`（LK 名 `s6e8fc3`），LK 初始化 DSI 时保持 **DSC**
-开启，并且从不关闭。主线 `mtk_dsi` 没有 DSC 支持；在 LK 的 live stream 上
-重新初始化 panel 或重配 DSI PHY 会破坏显示控制器状态，导致硬挂。仅注册
-panel 驱动也不够：DSI 命令通道（VM 命令）没有处于可用状态。
+背光已经通过 **LK video stream + DSI VM command engine** 工作（DCS
+`0x51/0x53` 亮度、`0x28/0x10` 关屏、`0x11/0x29` 唤醒），panel/DSI/PHY
+在 0022–0024 里。KMS/DRM 仍不可用：LK 保持 **DSC** 开启，主线 `mtk_dsi`
+没有 DSC 支持；完整 modeset 会重配 DSI/PHY 并硬挂（USB/Wi-Fi 全断）。
+90/120 Hz 和 DRM DPMS 也要等 KMS/DSC。
 
 ## 安全要求
 

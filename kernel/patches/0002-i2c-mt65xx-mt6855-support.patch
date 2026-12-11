@@ -1,6 +1,8 @@
+diff --git a/drivers/i2c/busses/i2c-mt65xx.c b/drivers/i2c/busses/i2c-mt65xx.c
+index 45d0d7156..a1c45298f 100644
 --- a/drivers/i2c/busses/i2c-mt65xx.c
 +++ b/drivers/i2c/busses/i2c-mt65xx.c
-@@ -536,6 +536,7 @@
+@@ -536,6 +536,7 @@ static const struct of_device_id mtk_i2c_of_match[] = {
  	{ .compatible = "mediatek,mt8186-i2c", .data = &mt8186_compat },
  	{ .compatible = "mediatek,mt8188-i2c", .data = &mt8188_compat },
  	{ .compatible = "mediatek,mt8192-i2c", .data = &mt8192_compat },
@@ -8,15 +10,24 @@
  	{}
  };
  MODULE_DEVICE_TABLE(of, mtk_i2c_of_match);
-@@ -1437,14 +1438,17 @@
+@@ -1437,14 +1438,32 @@ static int mtk_i2c_probe(struct platform_device *pdev)
  	/* Get clocks one by one, some may be optional */
  	i2c->clocks[I2C_MT65XX_CLK_MAIN].clk = devm_clk_get(&pdev->dev, "main");
  	if (IS_ERR(i2c->clocks[I2C_MT65XX_CLK_MAIN].clk)) {
 -		dev_err(&pdev->dev, "cannot get main clock\n");
 -		return PTR_ERR(i2c->clocks[I2C_MT65XX_CLK_MAIN].clk);
-+		/* beryl/MT6855: no mainline clock driver exists yet. The bootloader
-+		 * leaves the i2c clock running, so keep going with a fixed source
-+		 * rate instead of deferring probe forever. */
++		/*
++		 * beryl/MT6855: no mainline clock driver exists yet.  The
++		 * bootloader leaves the i2c clock running, so keep going with a
++		 * fixed source rate instead of deferring probe forever.  Do not
++		 * weaken this for other SoCs: they must provide clocks.
++		 */
++		if (!of_machine_is_compatible("mediatek,mt6855") &&
++		    !of_machine_is_compatible("mediatek,MT6855")) {
++			dev_err(&pdev->dev, "cannot get main clock\n");
++			return PTR_ERR(i2c->clocks[I2C_MT65XX_CLK_MAIN].clk);
++		}
++
 +		dev_warn(&pdev->dev, "no main clock, assuming 26MHz\n");
 +		i2c->clocks[I2C_MT65XX_CLK_MAIN].clk = NULL;
  	}
@@ -25,24 +36,30 @@
  	if (IS_ERR(i2c->clocks[I2C_MT65XX_CLK_DMA].clk)) {
 -		dev_err(&pdev->dev, "cannot get dma clock\n");
 -		return PTR_ERR(i2c->clocks[I2C_MT65XX_CLK_DMA].clk);
++		if (!of_machine_is_compatible("mediatek,mt6855") &&
++		    !of_machine_is_compatible("mediatek,MT6855")) {
++			dev_err(&pdev->dev, "cannot get dma clock\n");
++			return PTR_ERR(i2c->clocks[I2C_MT65XX_CLK_DMA].clk);
++		}
++
 +		dev_warn(&pdev->dev, "no dma clock, assuming 26MHz\n");
 +		i2c->clocks[I2C_MT65XX_CLK_DMA].clk = NULL;
  	}
  
  	i2c->clocks[I2C_MT65XX_CLK_ARB].clk = devm_clk_get_optional(&pdev->dev, "arb");
-@@ -1469,8 +1473,14 @@
+@@ -1469,7 +1488,14 @@ static int mtk_i2c_probe(struct platform_device *pdev)
  
  	strscpy(i2c->adap.name, I2C_DRV_NAME, sizeof(i2c->adap.name));
  
 -	mtk_i2c_set_speed(i2c, clk_get_rate(i2c->clocks[speed_clk].clk));
 +	{
 +		unsigned long rate = clk_get_rate(i2c->clocks[speed_clk].clk);
- 
-+		if (!rate)
++
++		if (!rate && (of_machine_is_compatible("mediatek,mt6855") ||
++			      of_machine_is_compatible("mediatek,MT6855")))
 +			rate = 26000000;
 +		mtk_i2c_set_speed(i2c, rate);
 +	}
-+
+ 
  	if (i2c->dev_comp->max_dma_support > 32) {
  		ret = dma_set_mask(&pdev->dev,
- 				DMA_BIT_MASK(i2c->dev_comp->max_dma_support));

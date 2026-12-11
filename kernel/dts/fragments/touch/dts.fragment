@@ -55,8 +55,12 @@
 
 		/* 1 = GPIO_ACTIVE_LOW (vendor focaltech,reset-gpio flag) */
 		reset-gpios = <&pio 3 1>;
-		/* Measured active touch width; driver stretches it to 1080. */
-		focaltech,x-max = <1057>;
+		/*
+		 * No focaltech,x-max: the driver reports the controller's
+		 * native coordinates.  On this unit the natural mapping is
+		 * more accurate than the old 1057 -> 1080 stretch, including
+		 * at the edges and for multi-touch.
+		 */
 		/*
 		 * MT6369 VTP is a real regulator now (mediatek,mt6369-vtp,
 		 * declared below).  The i2c client defers until it registers,

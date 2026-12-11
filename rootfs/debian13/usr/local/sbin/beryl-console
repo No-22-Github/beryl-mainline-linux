@@ -2,6 +2,13 @@
 # Draw the beryl boot dashboard on the framebuffer console (tty0).
 [ -c /dev/tty0 ] || exit 0
 
+# A previous session (beryl-screen off) or a warm reboot can leave the
+# framebuffer blanked and the panel in DCS sleep.  Unblank first; the panel
+# driver's first backlight update sends the 0x11/0x29 wake pair.
+[ -w /sys/class/graphics/fb0/blank ] && echo 0 > /sys/class/graphics/fb0/blank 2>/dev/null
+BL=/sys/class/backlight/o17-38-0c-0a
+[ -w "$BL/bl_power" ] && echo 0 > "$BL/bl_power" 2>/dev/null
+
 {
     printf '\033[2J\033[H'
     echo "========================================================"

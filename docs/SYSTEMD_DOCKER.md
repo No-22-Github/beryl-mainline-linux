@@ -28,7 +28,6 @@ Rebuild:
 ```sh
 scripts/build_kernel.sh              # Image + DTB -> prebuilt/, boot-mainline.img
 scripts/build_wifi_modules.sh        # CONNAC/WMT stack
-scripts/build_battery_module.sh      # MT6375
 scripts/fetch_docker_cli.sh          # arm64 docker CLI (not shipped by trixie docker.io)
 rootfs/debian13/build_debian.sh      # userdata-debian.img
 ```

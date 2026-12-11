@@ -1,0 +1,711 @@
+diff --git a/drivers/gpu/drm/panel/Kconfig b/drivers/gpu/drm/panel/Kconfig
+index 7a520b4d6..f8fd02a0f 100644
+--- a/drivers/gpu/drm/panel/Kconfig
++++ b/drivers/gpu/drm/panel/Kconfig
+@@ -764,6 +764,19 @@ config DRM_PANEL_NOVATEK_NT51021
+ 	  Say Y here if you want to enable support for the panels built
+ 	  around the Novatek NT51021 Display controller.
+ 
++config DRM_PANEL_O17_38_0C_0A
++	tristate "Xiaomi o17_38_0c_0a 1080x2400 AMOLED panel"
++	depends on OF
++	depends on DRM_MIPI_DSI
++	depends on BACKLIGHT_CLASS_DEVICE
++	help
++	  Say Y here to enable support for the 1080x2400 4-lane DSI
++	  AMOLED panel named "o17_38_0c_0a" as found on the Xiaomi
++	  Redmi Note 14 5G (beryl).  The panel is a video-mode panel
++	  with panel-side DCS brightness control (no PWM backlight).
++
++	  To compile this driver as a module, choose M here.
++
+ config DRM_PANEL_OLIMEX_LCD_OLINUXINO
+ 	tristate "Olimex LCD-OLinuXino panel"
+ 	depends on OF
+diff --git a/drivers/gpu/drm/panel/Makefile b/drivers/gpu/drm/panel/Makefile
+index da5175909..503bf2190 100644
+--- a/drivers/gpu/drm/panel/Makefile
++++ b/drivers/gpu/drm/panel/Makefile
+@@ -74,6 +74,7 @@ obj-$(CONFIG_DRM_PANEL_NOVATEK_NT37801) += panel-novatek-nt37801.o
+ obj-$(CONFIG_DRM_PANEL_NOVATEK_NT39016) += panel-novatek-nt39016.o
+ obj-$(CONFIG_DRM_PANEL_NOVATEK_NT51021) += panel-novatek-nt51021.o
+ obj-$(CONFIG_DRM_PANEL_MANTIX_MLAF057WE51) += panel-mantix-mlaf057we51.o
++obj-$(CONFIG_DRM_PANEL_O17_38_0C_0A) += panel-o17-38-0c-0a.o
+ obj-$(CONFIG_DRM_PANEL_OLIMEX_LCD_OLINUXINO) += panel-olimex-lcd-olinuxino.o
+ obj-$(CONFIG_DRM_PANEL_ORISETECH_OTA5601A) += panel-orisetech-ota5601a.o
+ obj-$(CONFIG_DRM_PANEL_ORISETECH_OTM8009A) += panel-orisetech-otm8009a.o
+diff --git a/drivers/gpu/drm/panel/panel-o17-38-0c-0a.c b/drivers/gpu/drm/panel/panel-o17-38-0c-0a.c
+new file mode 100644
+index 000000000..94fe9df12
+--- /dev/null
++++ b/drivers/gpu/drm/panel/panel-o17-38-0c-0a.c
+@@ -0,0 +1,669 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * DRM panel driver for the Xiaomi/Redmi "o17_38_0c_0a" 1080x2400 AMOLED panel
++ * (Redmi Note 14 5G "beryl"), 4-lane DSI, RGB888, video (burst) mode.
++ *
++ * Converted from the vendor driver:
++ *   drivers/gpu/drm/panel/dsi_panel_o17_38_0c_0a_fhdp_vdo.c
++ * which is MediaTek/Xiaomi specific and depends on mtk_panel_ext, CMDQ and
++ * the MTK DSC wrapper.  This driver only uses mainline DRM/DCS APIs.
++ *
++ * Timings and init data are taken verbatim from the vendor driver; the
++ * line references in the comments point at the vendor file.
++ *
++ * Copyright (c) 2026 The beryl mainline port
++ */
++
++#include <linux/backlight.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/module.h>
++#include <linux/of.h>
++
++#include <video/mipi_display.h>
++
++#include <drm/drm_mipi_dsi.h>
++#include <drm/drm_modes.h>
++#include <drm/drm_panel.h>
++
++/*
++ * Vendor HBM_MAP_MAX_BRIGHTNESS / NORMAL_MAX_BRIGHTNESS
++ * (dsi_panel_o17_38_0c_0a_fhdp_vdo.c:43-44).
++ */
++#define O17_NORMAL_MAX_BRIGHTNESS	2047
++#define O17_HBM_MAX_BRIGHTNESS		4095
++/*
++ * A 0x51 value of 0 turns the AMOLED completely black, which also makes the
++ * brightness slider itself invisible.  Keep a small floor for the normal and
++ * HBM ranges; use bl_power (0x28/0x10) for a real screen off.
++ */
++#define O17_MIN_BRIGHTNESS		16
++
++struct o17_panel {
++	struct drm_panel panel;
++	struct mipi_dsi_device *dsi;
++	struct gpio_desc *reset_gpio;
++	struct gpio_desc *vddi_gpio;
++	struct gpio_desc *vci_gpio;
++	struct gpio_desc *led_en_gpio;
++	struct backlight_device *backlight;
++	bool lk_handover;
++	bool prepared;
++	bool enabled;
++	bool hbm_on;
++	bool hbm_known;
++	bool screen_on;
++};
++
++static inline struct o17_panel *to_o17_panel(struct drm_panel *panel)
++{
++	return container_of(panel, struct o17_panel, panel);
++}
++
++/*
++ * Send the vendor DSC enable + PPS.  Mainline 7.4.0-rc6 has no DSC support in
++ * mtk_dsi, so this is off by default: with the DDIC in DSC mode it would try
++ * to decode an uncompressed stream.  Enable only once the DSI host can emit
++ * DSC-compressed video.
++ */
++static bool o17_enable_dsc;
++module_param_named(dsc, o17_enable_dsc, bool, 0444);
++MODULE_PARM_DESC(dsc, "Send the vendor DSC enable/PPS sequence (needs host DSC support)");
++
++/*
++ * Vendor: lcm_panel_fhd60_init() (dsi_panel_o17_38_0c_0a_fhdp_vdo.c:509-625).
++ * 89 commands / 367 command+payload bytes including the DSC unlock/enable/PPS
++ * block; 85 commands / 269 bytes with it skipped (default).  Commands < 0xb0
++ * go out as DCS writes, >= 0xb0 as generic writes, matching
++ * lcm_dcs_write() (:302-320).  Verified byte-for-byte against the vendor
++ * table with a script; do not reorder.
++ */
++static void o17_panel_init(struct o17_panel *ctx)
++{
++	struct mipi_dsi_device *dsi = ctx->dsi;
++	struct mipi_dsi_multi_context dsi_ctx = { .dsi = dsi };
++
++	/* sleep out, then vendor asks 32 ms before touching the DDIC */
++	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_EXIT_SLEEP_MODE);
++	mipi_dsi_msleep(&dsi_ctx, 32);
++
++	/* FFC setting */
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xfc, 0x5a, 0x5a);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0x14, 0xdf);
++	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xdf, 0x01);
++	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xdf, 0x09, 0x30, 0x95, 0x46,
++				     0xe9, 0x46, 0xe9);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xfc, 0xa5, 0xa5);
++
++	/* 11bit Dimming */
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb2, 0x01, 0x31);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
++
++	if (o17_enable_dsc) {
++		/* DSC (vendor :523-538, PPS payload from mtk_panel_params) */
++		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x9f, 0xa5, 0xa5);
++		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x9d, 0x01);
++		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x9e,
++			0x11, 0x00, 0x00, 0x89, 0x30, 0x80, 0x09, 0x60,
++			0x04, 0x38, 0x00, 0x28, 0x02, 0x1c, 0x02, 0x1c,
++			0x02, 0x00, 0x02, 0x0e, 0x00, 0x20, 0x03, 0xdd,
++			0x00, 0x07, 0x00, 0x0c, 0x02, 0x77, 0x02, 0x8b,
++			0x18, 0x00, 0x10, 0xf0, 0x03, 0x0c, 0x20, 0x00,
++			0x06, 0x0b, 0x0b, 0x33, 0x0e, 0x1c, 0x2a, 0x38,
++			0x46, 0x54, 0x62, 0x69, 0x70, 0x77, 0x79, 0x7b,
++			0x7d, 0x7e, 0x01, 0x02, 0x01, 0x00, 0x09, 0x40,
++			0x09, 0xbe, 0x19, 0xfc, 0x19, 0xfa, 0x19, 0xf8,
++			0x1a, 0x38, 0x1a, 0x78, 0x1a, 0xb6, 0x2a, 0xf6,
++			0x2b, 0x34, 0x2b, 0x74, 0x3b, 0x74, 0x6b, 0xf4,
++			0x00);
++		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x9f, 0x5a, 0x5a);
++	}
++
++	/* brightness control (0x21 for the 60 Hz/FFC mode, vendor :539-543) */
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
++	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x60, 0x21);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf7, 0x0b);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
++
++	/* Steal Light Repair Code */
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0x40, 0xf2);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf2, 0x03);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
++
++	/* vint voltage control */
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xfc, 0x5a, 0x5a);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0x11, 0xfe);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xfe, 0x00);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xfc, 0xa5, 0xa5);
++
++	/* dimming setting */
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0x0d, 0xb2);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb2, 0x08);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0x0c, 0xb2);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb2, 0x20);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf7, 0x0b);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
++
++	/* flat mode on */
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0x89, 0xb1);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb1, 0x2d);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0x8e, 0xb1);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb1, 0x0f);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0x86, 0xb1);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb1, 0x02);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0x04, 0xb8);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb8, 0x8f);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0x07, 0xb8);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb8, 0x8f);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
++
++	/* LTPS setting */
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0x1f, 0xc3);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xc3, 0x2c, 0x26);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0x24, 0xc3);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xc3, 0x17, 0x23, 0x22);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0x33, 0xc3);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xc3, 0x1b);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0x6f, 0xc3);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xc3, 0x38, 0x15);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0x74, 0xc3);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xc3, 0x1e, 0x24, 0x1e);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0x83, 0xc3);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xc3, 0x3f);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0xa3, 0xc3);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xc3, 0x2c, 0x26);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0xa8, 0xc3);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xc3, 0x17, 0x23, 0x22);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0xb7, 0xc3);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xc3, 0x1b);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0xf3, 0xc3);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xc3, 0x1d, 0x1d, 0x1d, 0x1d);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf7, 0x0b);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
++
++	/* Mux setting */
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0x0c, 0xf6);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf6, 0x45, 0x20);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0x1f, 0xf6);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf6, 0x41, 0x20);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0x32, 0xf6);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf6, 0x45, 0x20);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0x2c, 0xf6);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf6, 0x00, 0x00, 0x00,
++					 0x48, 0x4a);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf7, 0x0b);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
++
++	/* err fg setting */
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xfc, 0x5a, 0x5a);
++	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xed, 0x01, 0xcd, 0x00);
++	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xe1, 0x93);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0x06, 0xf4);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf4, 0x1f);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xfc, 0xa5, 0xa5);
++
++	/* brightness to 0, wait, then display on (vendor :620-624) */
++	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_CONTROL_DISPLAY, 0x28);
++	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
++				     0x00, 0x00);
++	mipi_dsi_msleep(&dsi_ctx, 100);
++	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x9f, 0xa5, 0xa5);
++	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_SET_DISPLAY_ON);
++}
++
++static int o17_panel_prepare(struct drm_panel *panel)
++{
++	struct o17_panel *ctx = to_o17_panel(panel);
++	struct mipi_dsi_device *dsi = ctx->dsi;
++	struct mipi_dsi_multi_context dsi_ctx = { .dsi = dsi };
++	int ret;
++
++	if (ctx->prepared)
++		return 0;
++
++	/*
++	 * LK handover: the bootloader already initialized the panel and its
++	 * DSI stream is live.  Touch nothing (no rails, no reset pulse, no
++	 * init sequence); just let the DRM pipeline and the backlight device
++	 * come up on top of the running panel.
++	 */
++	if (ctx->lk_handover) {
++		ctx->hbm_on = false;
++		ctx->hbm_known = false;
++		/*
++		 * The stream is live, but the DDIC may be asleep: a DCS 0x10
++		 * survives a warm reboot because the rails are never cycled.
++		 * Start "off" so the first backlight update (or panel enable)
++		 * sends the 0x11/0x29 wake pair.
++		 */
++		ctx->screen_on = false;
++		ctx->prepared = true;
++		return 0;
++	}
++
++	/* vendor :770-817: VCI on, 20 ms, reset pulse, init */
++	if (ctx->vddi_gpio)
++		gpiod_set_value_cansleep(ctx->vddi_gpio, 1);
++	if (ctx->vci_gpio) {
++		gpiod_set_value_cansleep(ctx->vci_gpio, 1);
++		msleep(20);
++	}
++
++	/* vendor :627-644: reset 1 -> 10 ms -> 0 -> 10 ms -> 1 -> 20 ms */
++	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
++	msleep(10);
++	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
++	msleep(10);
++	gpiod_set_value_cansleep(ctx->reset_gpio, 1);
++	msleep(20);
++
++	o17_panel_init(ctx);
++
++	ret = dsi_ctx.accum_err;
++	if (ret) {
++		dev_err(&ctx->dsi->dev, "failed to initialize panel: %d\n", ret);
++		gpiod_set_value_cansleep(ctx->reset_gpio, 0);
++		return ret;
++	}
++
++	/*
++	 * LCM_LED_EN (GPIO161 in the live DT) is driven by the vendor mtkfb
++	 * pinctrl state "lcm_led_en1_gpio"; no mainline driver owns it, so the
++	 * panel driver does.  Without it the panel stays dark even though the
++	 * DDIC accepts DCS brightness writes.
++	 */
++	if (ctx->led_en_gpio)
++		gpiod_set_value_cansleep(ctx->led_en_gpio, 1);
++
++	ctx->hbm_on = false;
++	ctx->prepared = true;
++
++	return 0;
++}
++
++static int o17_panel_disable(struct drm_panel *panel)
++{
++	struct o17_panel *ctx = to_o17_panel(panel);
++	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
++
++	if (!ctx->enabled)
++		return 0;
++
++	/*
++	 * backlight_disable() calls update_status() with the blank flag set,
++	 * which now sends the 0x28/0x10 screen-off pair; the explicit DCS
++	 * below is only for the cold-boot (non-handover) path and is
++	 * redundant with it.
++	 */
++	backlight_disable(ctx->backlight);
++
++	if (!ctx->lk_handover) {
++		/* vendor :683-722 */
++		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x9f, 0xa5, 0xa5);
++		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_SET_DISPLAY_OFF);
++		mipi_dsi_msleep(&dsi_ctx, 20);
++		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_ENTER_SLEEP_MODE);
++		mipi_dsi_msleep(&dsi_ctx, 150);
++	}
++
++	ctx->enabled = false;
++
++	return dsi_ctx.accum_err;
++}
++
++static int o17_panel_unprepare(struct drm_panel *panel)
++{
++	struct o17_panel *ctx = to_o17_panel(panel);
++
++	if (!ctx->prepared)
++		return 0;
++
++	/* LK handover: leave rails, reset and panel state as LK left them */
++	if (ctx->lk_handover) {
++		ctx->prepared = false;
++		return 0;
++	}
++
++	/* vendor :724-768 */
++	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
++	msleep(20);
++
++	if (ctx->led_en_gpio)
++		gpiod_set_value_cansleep(ctx->led_en_gpio, 0);
++
++	if (ctx->vci_gpio) {
++		gpiod_set_value_cansleep(ctx->vci_gpio, 0);
++		udelay(5000);
++	}
++
++	ctx->prepared = false;
++
++	return 0;
++}
++
++static int o17_panel_enable(struct drm_panel *panel)
++{
++	struct o17_panel *ctx = to_o17_panel(panel);
++
++	if (ctx->enabled)
++		return 0;
++
++	/* vendor :819-835 only unblanks the backlight here */
++	backlight_enable(ctx->backlight);
++	ctx->enabled = true;
++
++	return 0;
++}
++
++static int o17_panel_get_modes(struct drm_panel *panel,
++			       struct drm_connector *connector)
++{
++	struct drm_display_mode *mode;
++
++	/*
++	 * Vendor timings come from dsi_panel_o17_38_0c_0a_fhdp_vdo.c:838-902:
++	 *   HFP 140 / HSA 16 / HBP 24 -> htotal 1260 for all modes
++	 *   60 Hz:  VFP 2452 / VSA 2 / VBP 10 -> vtotal 4864, clock 367718 kHz
++	 *   90 Hz:  VFP  836 / VSA 2 / VBP 10 -> vtotal 3248, clock 368323 kHz
++	 *   120 Hz: VFP   20 / VSA 2 / VBP 10 -> vtotal 2432, clock 367718 kHz
++	 *
++	 * The advertised mode is 60 Hz with the 120 Hz blanking (vtotal 2432):
++	 *   clock = 1260 * 2432 * 60 = 183859 kHz
++	 *   link  = 183859 kHz * 24 bpp / 4 lanes = 1.103 Gbit/s/lane
++	 * which is the vendor-proven 1.1 Gbit/s link rate (and stays under the
++	 * stock mtk_dsi 1.5 Gbit/s mode_valid cap).  The vendor 60 Hz mode with
++	 * VFP 2452 needs 2.206 Gbit/s and is kept below but not advertised.
++	 *
++	 * Only one mode is advertised: switching the vendor FFC setting needs
++	 * a DCS 0x60 write (dfps_cmd_table, vendor :1103-1108) and drm_panel
++	 * has no mode_set callback, so runtime 60 <-> 120 Hz switching would
++	 * leave the DDIC in the wrong FFC mode.
++	 */
++	static const struct drm_display_mode o17_modes[] = {
++		{
++			/* 60 Hz, 120 Hz blanking, 1.103 Gbit/s/lane (advertised) */
++			.clock = 183859,
++			.hdisplay = 1080, .hsync_start = 1220,
++			.hsync_end = 1236, .htotal = 1260,
++			.vdisplay = 2400, .vsync_start = 2420,
++			.vsync_end = 2422, .vtotal = 2432,
++		}, {
++			/* vendor 60 Hz with VFP padding (:892-902), 2.206 Gbit/s */
++			.clock = 367718,
++			.hdisplay = 1080, .hsync_start = 1220,
++			.hsync_end = 1236, .htotal = 1260,
++			.vdisplay = 2400, .vsync_start = 4852,
++			.vsync_end = 4854, .vtotal = 4864,
++		}, {
++			/* 90 Hz, vendor fhd_90_mode :880-890 */
++			.clock = 368323,
++			.hdisplay = 1080, .hsync_start = 1220,
++			.hsync_end = 1236, .htotal = 1260,
++			.vdisplay = 2400, .vsync_start = 3236,
++			.vsync_end = 3238, .vtotal = 3248,
++		}, {
++			/* 120 Hz, vendor fhd_120_mode :868-878 */
++			.clock = 367718,
++			.hdisplay = 1080, .hsync_start = 1220,
++			.hsync_end = 1236, .htotal = 1260,
++			.vdisplay = 2400, .vsync_start = 2420,
++			.vsync_end = 2422, .vtotal = 2432,
++		},
++	};
++
++	mode = drm_mode_duplicate(connector->dev, &o17_modes[0]);
++	if (!mode)
++		return -ENOMEM;
++
++	drm_mode_set_name(mode);
++	mode->type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED;
++	mode->width_mm = 70;	/* vendor: 69550 um */
++	mode->height_mm = 155;	/* vendor: 154560 um */
++	drm_mode_probed_add(connector, mode);
++
++	connector->display_info.width_mm = 70;
++	connector->display_info.height_mm = 155;
++
++	return 1;
++}
++
++static const struct drm_panel_funcs o17_panel_funcs = {
++	.prepare = o17_panel_prepare,
++	.enable = o17_panel_enable,
++	.disable = o17_panel_disable,
++	.unprepare = o17_panel_unprepare,
++	.get_modes = o17_panel_get_modes,
++};
++
++/*
++ * Panel-side DCS brightness (0x51) with HBM support through 0x53.
++ * Verdict in REPORT.md: the vendor backlight path is DCS, not disp_pwm0.
++ * Vendor reference: lcm_setbacklight_cmdq() (dsi_panel_...:950-990) and
++ * mtk_drm_setbacklight() -> DSI_SET_BL -> set_backlight_cmdq.
++ *
++ * 0x53 is written only when the normal/HBM mode changes (or after a wake,
++ * when the DDIC state is unknown): every write blocks until the command has
++ * been injected into the live video stream, and a slider drag issues a lot
++ * of them.
++ */
++static int o17_panel_set_brightness(struct o17_panel *ctx, u16 level)
++{
++	struct mipi_dsi_device *dsi = ctx->dsi;
++	bool hbm = level > O17_NORMAL_MAX_BRIGHTNESS;
++	u8 hbm_cmd[] = { MIPI_DCS_WRITE_CONTROL_DISPLAY, hbm ? 0xe8 : 0x28 };
++	int ret;
++
++	if (hbm)
++		level -= O17_NORMAL_MAX_BRIGHTNESS + 1;
++
++	if (level < O17_MIN_BRIGHTNESS)
++		level = O17_MIN_BRIGHTNESS;
++
++	if (!ctx->hbm_known || ctx->hbm_on != hbm) {
++		/* 7.4: no non-multi mipi_dsi_dcs_write_seq() helper */
++		ret = mipi_dsi_dcs_write_buffer(dsi, hbm_cmd, sizeof(hbm_cmd));
++		if (ret < 0)
++			return ret;
++		ctx->hbm_on = hbm;
++		ctx->hbm_known = true;
++	}
++
++	return mipi_dsi_dcs_set_display_brightness_large(dsi, level);
++}
++
++/*
++ * Brightness and screen off/on.  This is the whole userspace interface:
++ *   /sys/class/backlight/o17-38-0c-0a/brightness  0..4095
++ *   /sys/class/backlight/o17-38-0c-0a/bl_power   0 = on, != 0 = off
++ *
++ * Orbital's DisplayBackend writes brightness = percent * max_brightness /
++ * 100 and toggles bl_power with "1"/"0"; the backlight core calls
++ * update_status() for both, so no private sysfs attribute is needed.
++ * bl_power "1" is not FB_BLANK_POWERDOWN (4), hence the blank test is
++ * "power != BACKLIGHT_POWER_ON" via backlight_is_blank(), not "power == 4".
++ */
++static int o17_panel_bl_update_status(struct backlight_device *bl)
++{
++	struct o17_panel *ctx = bl_get_data(bl);
++	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
++
++	if (!ctx->prepared)
++		return 0;
++
++	if (backlight_is_blank(bl)) {
++		if (!ctx->screen_on)
++			return 0;
++
++		/* vendor lcm_disable(): 0x28, 20 ms, 0x10, 150 ms */
++		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_SET_DISPLAY_OFF);
++		mipi_dsi_msleep(&dsi_ctx, 20);
++		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_ENTER_SLEEP_MODE);
++		mipi_dsi_msleep(&dsi_ctx, 150);
++		if (dsi_ctx.accum_err)
++			return dsi_ctx.accum_err;
++		ctx->screen_on = false;
++
++		return 0;
++	}
++
++	if (!ctx->screen_on) {
++		/*
++		 * 0x11, 120 ms (MIPI sleep-out time; the vendor init only waits
++		 * 32 ms because the DDIC was just reset), 0x29.  Then re-apply
++		 * the brightness and force a 0x53 rewrite because the DDIC may
++		 * have dropped the HBM setting across sleep.
++		 */
++		dev_info(&ctx->dsi->dev,
++			 "wake DDIC (0x11/0x29), restoring brightness\n");
++		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_EXIT_SLEEP_MODE);
++		mipi_dsi_msleep(&dsi_ctx, 120);
++		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_SET_DISPLAY_ON);
++		if (dsi_ctx.accum_err)
++			return dsi_ctx.accum_err;
++		ctx->screen_on = true;
++		ctx->hbm_known = false;
++	}
++
++	return o17_panel_set_brightness(ctx, bl->props.brightness);
++}
++
++static const struct backlight_ops o17_panel_bl_ops = {
++	.update_status = o17_panel_bl_update_status,
++};
++
++static int o17_panel_probe(struct mipi_dsi_device *dsi)
++{
++	struct device *dev = &dsi->dev;
++	struct o17_panel *ctx;
++	struct backlight_properties props = {
++		.type = BACKLIGHT_RAW,
++		.max_brightness = O17_HBM_MAX_BRIGHTNESS,
++		/*
++		 * Read-back is impossible: 0x52 needs a DCS read, which the
++		 * live video stream cannot do.  Report 1024 (25%) until the
++		 * first userspace write; LK's actual level stays untouched.
++		 */
++		.brightness = 1024,
++		.power = BACKLIGHT_POWER_ON,
++	};
++	enum gpiod_flags gpio_flags;
++	int ret;
++
++	ctx = devm_drm_panel_alloc(dev, struct o17_panel, panel,
++				   &o17_panel_funcs,
++				   DRM_MODE_CONNECTOR_DSI);
++	if (IS_ERR(ctx))
++		return PTR_ERR(ctx);
++
++	ctx->dsi = dsi;
++
++	/*
++	 * "xiaomi,lk-handover": the bootloader already initialized the panel
++	 * and its DSI stream is live.  Do not drive any panel GPIO (ASK, do
++	 * not touch) and skip the init sequence in prepare().
++	 */
++	ctx->lk_handover = device_property_read_bool(dev, "xiaomi,lk-handover");
++	gpio_flags = ctx->lk_handover ? GPIOD_ASIS : GPIOD_OUT_HIGH;
++
++	/*
++	 * Live DT: reset-gpios = <&pio 95 0>, vddi-gpios = <&pio 162 0>,
++	 * vci-gpios = <&pio 183 0>.  The vendor driver uses raw GPIO levels:
++	 * 1 = out of reset, so the reset pulse is 1 -> 0 (10 ms) -> 1.
++	 */
++	ctx->reset_gpio = devm_gpiod_get(dev, "reset", gpio_flags);
++	if (IS_ERR(ctx->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(ctx->reset_gpio),
++				     "failed to get reset-gpios\n");
++
++	/*
++	 * VDDI is never toggled by the vendor driver (all vddi handling is
++	 * commented out at :744-752 and :779-787); keep the I/O rail on.
++	 */
++	ctx->vddi_gpio = devm_gpiod_get_optional(dev, "vddi", gpio_flags);
++	if (IS_ERR(ctx->vddi_gpio))
++		return dev_err_probe(dev, PTR_ERR(ctx->vddi_gpio),
++				     "failed to get vddi-gpios\n");
++
++	ctx->vci_gpio = devm_gpiod_get_optional(dev, "vci", gpio_flags);
++	if (IS_ERR(ctx->vci_gpio))
++		return dev_err_probe(dev, PTR_ERR(ctx->vci_gpio),
++				     "failed to get vci-gpios\n");
++
++	/* LCM LED/EL power enable, actively driven by vendor mtkfb (GPIO161) */
++	ctx->led_en_gpio = devm_gpiod_get_optional(dev, "led-en", gpio_flags);
++	if (IS_ERR(ctx->led_en_gpio))
++		return dev_err_probe(dev, PTR_ERR(ctx->led_en_gpio),
++				     "failed to get led-en-gpios\n");
++
++	mipi_dsi_set_drvdata(dsi, ctx);
++
++	/*
++	 * LK handover with no KMS master: drm_panel prepare()/enable() never
++	 * run, so mark the panel prepared here.  Backlight and screen off/on
++	 * writes then go straight to DCS instead of being dropped by the
++	 * "!prepared" guard in o17_panel_bl_update_status().
++	 *
++	 * screen_on stays false on purpose: backlight_device_register() calls
++	 * update_status() once, which sends 0x11/0x29 and restores the
++	 * brightness.  That is the only wake path after a warm reboot, where
++	 * LK leaves a sleeping DDIC (DCS 0x10) and live DSI stream behind.
++	 */
++	if (ctx->lk_handover) {
++		ctx->prepared = true;
++		ctx->hbm_known = false;
++	}
++
++	/* vendor :1730-1733; 7.4 has NO_EOT_PACKET, EOT is on by default */
++	dsi->lanes = 4;
++	dsi->format = MIPI_DSI_FMT_RGB888;
++	dsi->mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_BURST |
++			  MIPI_DSI_MODE_LPM | MIPI_DSI_CLOCK_NON_CONTINUOUS;
++
++	ctx->backlight = devm_backlight_device_register(dev, "o17-38-0c-0a",
++							dev, ctx,
++							&o17_panel_bl_ops,
++							&props);
++	if (IS_ERR(ctx->backlight))
++		return dev_err_probe(dev, PTR_ERR(ctx->backlight),
++				     "failed to register backlight\n");
++
++	ctx->panel.prepare_prev_first = true;
++
++	ret = devm_drm_panel_add(dev, &ctx->panel);
++	if (ret)
++		return ret;
++
++	ret = devm_mipi_dsi_attach(dev, dsi);
++	if (ret < 0) {
++		dev_err(dev, "failed to attach to DSI host: %d\n", ret);
++		return ret;
++	}
++
++	return 0;
++}
++
++static const struct of_device_id o17_panel_of_match[] = {
++	{ .compatible = "xiaomi,o17-38-0c-0a" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, o17_panel_of_match);
++
++static struct mipi_dsi_driver o17_panel_driver = {
++	.probe = o17_panel_probe,
++	.driver = {
++		.name = "panel-o17-38-0c-0a",
++		.of_match_table = o17_panel_of_match,
++	},
++};
++module_mipi_dsi_driver(o17_panel_driver);
++
++MODULE_AUTHOR("beryl mainline port");
++MODULE_DESCRIPTION("DRM driver for the o17_38_0c_0a 1080x2400 AMOLED DSI panel");
++MODULE_LICENSE("GPL");

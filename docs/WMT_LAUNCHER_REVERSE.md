@@ -944,7 +944,7 @@ int main(void)
 ### 5.2 不重启反复验证：热替换 + 重新触发 pwr_on
 
 模块清单（`prebuilt/modules/`）：`btif_drv.ko`、`mtk_wifi_shim.ko`、`wmt_drv.ko`、
-`wmt_chrdev_wifi.ko`、`wlan_drv_gen4m_6855.ko`（`mt6375_beryl.ko` 与 Wi-Fi 无关）。
+`wmt_chrdev_wifi.ko`、`wlan_drv_gen4m_6855.ko`（电池驱动已内核化，与 Wi-Fi 无关）。
 
 ```
 # 0) 先确认当前是关的，避免带状态切换

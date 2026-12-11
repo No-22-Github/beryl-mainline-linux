@@ -23,43 +23,59 @@ index 4e7682dfe..3492eea22 100644
  
  void __init bootmem_init(void)
 diff --git a/drivers/phy/mediatek/phy-mtk-tphy.c b/drivers/phy/mediatek/phy-mtk-tphy.c
-index 22273a4df..8ef187917 100644
+index 22273a4df..14c662826 100644
 --- a/drivers/phy/mediatek/phy-mtk-tphy.c
 +++ b/drivers/phy/mediatek/phy-mtk-tphy.c
-@@ -871,8 +871,21 @@ static void u2_phy_instance_power_on(struct mtk_tphy *tphy,
+@@ -864,6 +864,19 @@ static void u2_phy_instance_init(struct mtk_tphy *tphy,
+ 	dev_dbg(tphy->dev, "%s(%d)\n", __func__, index);
+ }
+ 
++/*
++ * The MT6855 phone-product PHY needs a vendor wake sequence before OTG is
++ * enabled.  The vendor DTB describes the PHY as "mediatek,generic-tphy-v2",
++ * so gate on the board compatible as well as the future SoC-specific one;
++ * this must never run on other MediaTek SoCs.
++ */
++static bool u2_phy_needs_mt6855_quirk(struct mtk_tphy *tphy)
++{
++	return of_device_is_compatible(tphy->dev->of_node, "mediatek,mt6855-tphy") ||
++	       of_machine_is_compatible("mediatek,mt6855") ||
++	       of_machine_is_compatible("mediatek,MT6855");
++}
++
+ static void u2_phy_instance_power_on(struct mtk_tphy *tphy,
+ 	struct mtk_phy_instance *instance)
+ {
+@@ -871,9 +884,29 @@ static void u2_phy_instance_power_on(struct mtk_tphy *tphy,
  	void __iomem *com = u2_banks->com;
  	u32 index = instance->index;
  
-+	/* MT6855 phone-product PHY wake toggle (from beryl-u-oss) */
-+	mtk_phy_set_bits(com + U3P_U2PHYDTM0, P2C_FORCE_SUSPENDM);
-+	mtk_phy_clear_bits(com + U3P_U2PHYDTM0, P2C_RG_SUSPENDM);
-+	mtk_phy_set_bits(com + U3P_U2PHYDTM0, P2C_RG_SUSPENDM);
-+	udelay(30);
-+	mtk_phy_clear_bits(com + U3P_U2PHYDTM0, P2C_FORCE_SUSPENDM | P2C_RG_SUSPENDM);
++	if (u2_phy_needs_mt6855_quirk(tphy)) {
++		/* MT6855 phone-product PHY wake toggle (from beryl-u-oss) */
++		mtk_phy_set_bits(com + U3P_U2PHYDTM0, P2C_FORCE_SUSPENDM);
++		mtk_phy_clear_bits(com + U3P_U2PHYDTM0, P2C_RG_SUSPENDM);
++		mtk_phy_set_bits(com + U3P_U2PHYDTM0, P2C_RG_SUSPENDM);
++		udelay(30);
++		mtk_phy_clear_bits(com + U3P_U2PHYDTM0,
++				   P2C_FORCE_SUSPENDM | P2C_RG_SUSPENDM);
++	}
 +
  	/* OTG Enable */
  	mtk_phy_set_bits(com + U3P_USBPHYACR6, PA6_RG_U2_OTG_VBUSCMP_EN);
-+	/* Force valid B-device VBUS/BVALID/AVALID/SESSEND=0 for MT6855 MUSB */
-+	mtk_phy_set_bits(com + U3P_U2PHYDTM1,
-+			 BIT(13) | BIT(12) | BIT(11) | BIT(10) | BIT(9) | BIT(8) |
-+			 BIT(5) | BIT(3) | BIT(2) | BIT(1));
-+	mtk_phy_clear_bits(com + U3P_U2PHYDTM1, BIT(4));
-+	udelay(800);
  
++	if (u2_phy_needs_mt6855_quirk(tphy)) {
++		/* Force valid B-device VBUS/BVALID/AVALID/SESSEND=0 */
++		mtk_phy_set_bits(com + U3P_U2PHYDTM1,
++				 BIT(13) | BIT(12) | BIT(11) | BIT(10) |
++				 BIT(9) | BIT(8) | BIT(5) | BIT(3) |
++				 BIT(2) | BIT(1));
++		mtk_phy_clear_bits(com + U3P_U2PHYDTM1, BIT(4));
++		udelay(800);
++	}
++
  	mtk_phy_set_bits(com + U3P_U2PHYDTM1, P2C_RG_VBUSVALID | P2C_RG_AVALID);
  
-diff --git a/drivers/usb/musb/musb_gadget.c b/drivers/usb/musb/musb_gadget.c
-index 016d3f3fc..efb91718e 100644
---- a/drivers/usb/musb/musb_gadget.c
-+++ b/drivers/usb/musb/musb_gadget.c
-@@ -1608,6 +1608,7 @@ static void musb_pullup(struct musb *musb, int is_on)
- 	musb_dbg(musb, "gadget D+ pullup %s",
- 		str_on_off(is_on));
- 	musb_writeb(musb->mregs, MUSB_POWER, power);
-+	dev_info(musb->controller, "musb_pullup(%d): POWER=0x%02x DEVCTL=0x%02x\n", is_on, musb_readb(musb->mregs, MUSB_POWER), musb_readb(musb->mregs, MUSB_DEVCTL));
- }
- 
- #if 0
+ 	mtk_phy_clear_bits(com + U3P_U2PHYDTM1, P2C_RG_SESSEND);
 diff --git a/init/main.c b/init/main.c
 index f14780345..956414a21 100644
 --- a/init/main.c

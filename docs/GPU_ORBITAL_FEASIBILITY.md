@@ -50,7 +50,7 @@ config DRM_POWERVR
 
 要点：
 - 模块名 `powervr`，ARM64 可用。
-- **本项目 defconfig 已经打开了 `CONFIG_DRM_POWERVR=m`**（`kernel/configs/mt6855_beryl_defconfig:4089`），但 `prebuilt/modules/` 里没有 `powervr.ko`，需要重新构建并安装模块。
+- **本项目 defconfig 已经打开了 `CONFIG_DRM_POWERVR=m`**（`kernel/configs/mt6855_beryl_defconfig`），但 `prebuilt/modules/` 里没有 `powervr.ko`，需要重新构建并安装模块。
 - 驱动是 **render-only DRM 设备**：它**不需要任何显示控制器/KMS**，自己注册 card/render 节点。这一点非常重要——它把"GPU"和"显示"解耦，是路线 (b) 能独立存在的技术原因。
 
 ### 1.2 支持哪些 GPU（精确白名单）
@@ -297,9 +297,9 @@ README「移植说明」原话：**"目前仅在一加 6T（Snapdragon 845）上
 | 一个能出画面的 QPA | `simpledrm` + `/dev/fb0`（1080×2400，stride 4352，a8r8g8b8） | ✅ **`linuxfb` 平台插件可用**（Debian `libqt6gui6` 自带 `libqlinuxfb.so`） |
 | EGL/GBM + 真 KMS（eglfs 路径） | 无（simpledrm 无 render node，无 GPU） | ❌ eglfs 走不通；**换 linuxfb** |
 | Qt Quick GPU 渲染 | 无 GPU | ✅ 用 **`QT_QUICK_BACKEND=software`**（CPU 光栅） |
-| 触摸 evdev | 无触摸驱动（无 pinctrl/i2c-touch 上游） | ❌ 缺（可用 USB/串口键盘或先做"只显示"） |
-| 电源/音量键 | 无 `pm8k`/`mt6363-keys` 上游驱动 | ❌ 缺 |
-| `/sys/class/backlight/*` | 无（AMOLED 亮度走 DSI，需 KMS+面板） | ❌ 缺（设置页会灰） |
+| 触摸 evdev | `focaltech-ft3519`，`/dev/input/event2`（MT-B 10 槽） | ✅ |
+| 电源/音量键 | `mtk-kpd` + `mt6363_keys` | ✅ |
+| `/sys/class/backlight/*` | `/sys/class/backlight/o17-38-0c-0a`（DCS `0x51/0x53` via LK handover） | ✅ 亮度/关屏；DPMS 不可用 |
 | `/sys/class/leds/*` | 部分/无 | ⚠️ 视内核 |
 | NetworkManager | 有（Wi-Fi/CDC-ECM，Debian 13） | ✅ |
 | ModemManager / mmcli | 无 modem 驱动（CCCI/`ccci_md_all` 未移植） | ❌ 缺（Modem 页不可用） |
@@ -314,7 +314,7 @@ README「移植说明」原话：**"目前仅在一加 6T（Snapdragon 845）上
 
 **先澄清一个前提**：`simpledrm` **本身就是 DRM 驱动**，所以 `/dev/dri/card0` 其实**已经存在**。真正的目标是"card0 变成 MTK 显示控制器"，从而具备：真实 atomic plane、多图层、DMA-BUF 导入、页翻转、DSI 面板控制、DPMS、亮度。**simpledrm 没有 render node，也不能被 Wayland compositor 正常使用。**
 
-- 先决条件：clk-mt6855（topckgen/infracfg_ao/pericfg/dispsys）、scpsys DISP/MM_INFRA、`mtk_iommu` + SMI LARB（`mt6855-disp-iommu` = `iommu@1e802000`，需 larb0/1/2/4/7/9…）、`mtk-cmdq` + GCE、MUTEX、OVL/RDMA/COLOR/CCORR/AAL/GAMMA/DITHER、DSI0（`0x14017000`）、MIPI TX PHY（`0x11e50000`）、面板驱动（`dsi_panel_o17_38_0c_0a_fhdp_vdo`）+ 亮度/背光。
+- 先决条件：clk-mt6855（topckgen/infracfg_ao/pericfg/dispsys）、scpsys DISP/MM_INFRA、`mtk_iommu` + SMI LARB（`mt6855-disp-iommu` = `iommu@1e802000`，需 larb0/1/2/4/7/9…）、`mtk-cmdq` + GCE、MUTEX、OVL/RDMA/COLOR/CCORR/AAL/GAMMA/DITHER、DSI0（`0x14017000`）、MIPI TX PHY（`0x11e50000`）、面板驱动（`dsi_panel_o17_38_0c_0a_fhdp_vdo`）；背光已通过 LK handover 工作，KMS/DPMS 仍需这些。
 - 工作量：**3–6 人月**（熟手；其中前置 clk/pinctrl/scpsys 约 1–2 人月）。
 - 风险：**高**。① 厂商是 "mediatek_v2" 新一代 DDP，mainline 无同代可抄；② AMOLED 面板需要 vendor 初始化序列（可从 `beryl-u-oss` 面板驱动抽取）；③ CMDQ 依赖；④ 一旦 KMS 接管失败，现有 `simpledrm` 显示也会一起没（不可回退风险 → 必须保留 `boot_a` 回滚）。
 - 第一个验证手段：**不写驱动，先读寄存器**。用 `devmem`/小模块读 `0x14000000`(mmsys)、`0x14002000`(ovl0)、`0x14017000`(dsi0)、`0x11e50000`(mipi tx) 的 ID/状态寄存器，确认这些块此刻是否被 LK 供电点亮（display 域大概率是 on，这解释了 simpledrm 能用）。若可读，再验证 `disp_iommu` 是否已在翻译模式。
@@ -453,7 +453,7 @@ devmem 0x13fbf000 32         # mfgcfg 门控状态（若可读）
 ## 8. 证据索引
 
 **本地（只读参考）**
-- `kernel/configs/mt6855_beryl_defconfig`：`CONFIG_DRM_POWERVR=m`(L4089)、`CONFIG_DRM_SIMPLEDRM=y`(L4257)、`CONFIG_DRM_MEDIATEK=m`(L4092)
+- `kernel/configs/mt6855_beryl_defconfig`：`CONFIG_DRM_POWERVR=m`、`CONFIG_DRM_SIMPLEDRM=y`、`CONFIG_DRM_MEDIATEK=y`
 - `kernel/dts/mt6855-xiaomi-beryl.dts`：`framebuffer@fe0c0000`（1080×2400、stride 4352、a8r8g8b8）
 - `kernel/dts/mt6855.dtsi` / `mt6855-xiaomi-beryl.dts`：**均无 GPU/MFG 节点**（待补）
 - 厂商树 `/Users/no22/.gemini/antigravity/scratch/mt6855-mainline/beryl-u-oss`：

@@ -1,0 +1,40 @@
+/*
+ * MT6855 dsi0 clock stubs for the backlight-only LK handover path.
+ *
+ * This fragment is SOURCE-MERGED into the vendor_boot base DTB (path B), not
+ * appended to dtbo_a.  The stock dsi0 node points its "engine" and "digital"
+ * clocks at the vendor clock controller, which has no mainline driver, so
+ * mtk_dsi would defer forever and no panel/backlight device would appear.
+ *
+ * The real gates are already on (LK + clk_ignore_unused); the rates below are
+ * nominal DISP0 DVFS level 2 and are never programmed into hardware.  "hs" is
+ * the D-PHY PLL clock provided by mipi_tx_config0 (drivers/phy/mediatek), so
+ * the third clock entry stays the existing phandle.
+ *
+ * Build the base with scripts/dtb/build-backlight.sh, which feeds this file
+ * to merge-dts.sh before build-flashables.sh packs vendor_boot_a.
+ */
+&{/} {
+	mm_disp_dsi0_clk: clock-mm-disp-dsi0 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <435000000>;
+		clock-output-names = "mm_disp_dsi0";
+	};
+
+	mm_dsi_clk: clock-mm-dsi {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <435000000>;
+		clock-output-names = "mm_dsi";
+	};
+};
+
+&dsi0 {
+	clocks = <&mm_disp_dsi0_clk>, <&mm_dsi_clk>, <&mipi_tx_config0>;
+	/*
+	 * clock-names stays as in the stock DT: "engine", "digital", "hs".
+	 * Do not add a status property here; the panel/handover fragment
+	 * controls dsi0 status from the dtbo overlay.
+	 */
+};

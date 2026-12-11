@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build the out-of-tree MT6363 PMIC key module (power + volume-up) against the
 # kernel tree in the mt6855-linux-src Docker volume and install it into
-# prebuilt/modules.  Same pattern as scripts/build_battery_module.sh and
+# prebuilt/modules.  Same pattern as scripts/build_mt6369_vtp.sh and
 # scripts/build_rtc_module.sh (bind-mounted scratch dir; the .ko is only a few
 # tens of KB, so no docker cp is needed).
 #

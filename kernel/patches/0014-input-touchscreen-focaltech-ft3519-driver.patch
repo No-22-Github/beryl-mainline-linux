@@ -1,6 +1,9 @@
+diff --git a/drivers/input/touchscreen/focaltech-ft3519.c b/drivers/input/touchscreen/focaltech-ft3519.c
+new file mode 100644
+index 000000000..fc67a11cc
 --- /dev/null
 +++ b/drivers/input/touchscreen/focaltech-ft3519.c
-@@ -0,0 +1,535 @@
+@@ -0,0 +1,533 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * FocalTech FT3519/FT3519T I2C touchscreen driver
@@ -46,6 +49,7 @@
 + *    runtime reset.
 + */
 +
++#include <linux/bitops.h>
 +#include <linux/delay.h>
 +#include <linux/gpio/consumer.h>
 +#include <linux/i2c.h>
@@ -94,7 +98,6 @@
 +	struct input_dev *input;
 +	struct gpio_desc *reset_gpio;
 +	struct regulator *vdd;
-+	u32 x_max;		/* active touch width in panel pixels */
 +	struct mutex bus_lock;	/* serializes I2C access */
 +	u16 reported;		/* slots reported as down in the last frame */
 +	u8 buf[FT3519_TOUCH_DATA_LEN];
@@ -219,20 +222,6 @@
 +	return y >> 4;
 +}
 +
-+/*
-+ * The touch sensor's active area is slightly narrower than the display:
-+ * measured max X is ~1057 while the panel is 1080 wide.  DT can declare the
-+ * real active width with "focaltech,x-max" and this stretches it over the
-+ * full 0..FT3519_X_MAX range.  Y already reaches the full height.
-+ */
-+static unsigned int ft3519_cal_x(const struct ft3519_ts *ts, unsigned int x)
-+{
-+	if (ts->x_max && ts->x_max < FT3519_X_MAX)
-+		x = (x * FT3519_X_MAX) / ts->x_max;
-+
-+	return min(x, FT3519_X_MAX);
-+}
-+
 +static void ft3519_release_all(struct ft3519_ts *ts)
 +{
 +	int i;
@@ -336,7 +325,7 @@
 +			continue;
 +		}
 +
-+		x = ft3519_cal_x(ts, min(ft3519_parse_x(p), FT3519_X_MAX));
++		x = min(ft3519_parse_x(p), FT3519_X_MAX);
 +		y = min(ft3519_parse_y(p), FT3519_Y_MAX);
 +		area = p[5] & 0x7f;
 +		if (!area)
@@ -395,24 +384,24 @@
 +	mutex_init(&ts->bus_lock);
 +	i2c_set_clientdata(client, ts);
 +
-+	if (device_property_read_u32(dev, "focaltech,x-max", &ts->x_max) ||
-+	    !ts->x_max || ts->x_max > FT3519_X_MAX)
-+		ts->x_max = FT3519_X_MAX;
-+
 +	/*
 +	 * vtouch-supply feeds the touch controller and is marked
-+	 * regulator-always-on by the vendor DT, so a missing or not yet
-+	 * registered provider must not keep the touchscreen from probing.
++	 * regulator-always-on by the vendor DT.  The MT6369 VTP driver is a
++	 * module that loads after WMT has brought up the PMIF, so a real
++	 * -EPROBE_DEFER must be propagated: probing the chip without the rail
++	 * only produces a bogus "no response at 0x38".  A supply that is
++	 * simply not described is still tolerated for bring-up.
 +	 */
 +	ts->vdd = devm_regulator_get_optional(dev, "vtouch");
 +	if (IS_ERR(ts->vdd)) {
 +		ret = PTR_ERR(ts->vdd);
 +		ts->vdd = NULL;
-+		if (ret != -ENODEV && ret != -ENOENT && ret != -EPROBE_DEFER) {
++		if (ret == -EPROBE_DEFER)
++			return ret;
++		if (ret != -ENODEV && ret != -ENOENT)
 +			return dev_err_probe(dev, ret,
 +					     "failed to get vtouch supply\n");
-+		}
-+		dev_warn(dev, "vtouch supply unavailable (%d), assuming always-on\n",
++		dev_warn(dev, "no vtouch supply (%d), assuming always-on\n",
 +			 ret);
 +	}
 +
@@ -454,13 +443,25 @@
 +	input_set_abs_params(input, ABS_MT_POSITION_Y, 0, FT3519_Y_MAX, 0, 0);
 +	input_set_abs_params(input, ABS_MT_TOUCH_MAJOR, 0, 127, 0, 0);
 +	input_set_abs_params(input, ABS_MT_PRESSURE, 0, 127, 0, 0);
-+	input_set_capability(input, EV_KEY, BTN_TOUCH);
 +
 +	ret = input_mt_init_slots(input, FT3519_MAX_SLOTS, INPUT_MT_DIRECT);
 +	if (ret) {
 +		dev_err_probe(dev, ret, "failed to init MT slots\n");
 +		goto err_disable_vdd;
 +	}
++
++	/*
++	 * Report protocol B only.  INPUT_MT_DIRECT makes the input core copy
++	 * the MT axes to the legacy ABS_X/ABS_Y/ABS_PRESSURE axes and emulate
++	 * a single-touch pointer; Qt's evdevtouch then creates a second,
++	 * zero-pressure contact per frame on top of the MT slots (visible as
++	 * trail colour changes).  Drop the legacy axes and BTN_TOUCH before
++	 * registration so userspace sees one contact stream.
++	 */
++	clear_bit(ABS_X, input->absbit);
++	clear_bit(ABS_Y, input->absbit);
++	clear_bit(ABS_PRESSURE, input->absbit);
++	clear_bit(BTN_TOUCH, input->keybit);
 +
 +	ts->input = input;
 +

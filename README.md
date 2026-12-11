@@ -5,7 +5,7 @@ Mainline Linux (`7.4.0-rc6`) + **Debian 13 (Trixie) ARM64** port for **Xiaomi Re
 Runs pure native ARM64 Linux directly on bare metal with **zero Android userspace**, full 108 GB UFS storage, 1080×2400 AMOLED console, USB CDC-ECM Ethernet, working onboard Wi-Fi (`wlan0`), touchscreen, keys, cpufreq and thermal sensors.
 
 The kernel is upstream Linux `7.4.0-rc6` plus the documented patch series in
-`kernel/patches/0001`–`0018` and ported out-of-tree Wi-Fi modules. For the
+`kernel/patches/0001`–`0025` and ported out-of-tree Wi-Fi modules. For the
 verified feature matrix, build/flash commands and known blockers, see
 [`docs/STATUS.md`](docs/STATUS.md); display is still `simpledrm`-only (no
 hardware backlight/KMS) and the GPU is blocked on unpublished firmware.
@@ -20,15 +20,17 @@ hardware backlight/KMS) and the GPU is blocked on unpublished firmware.
 | **RAM (8 GB LPDDR4X)** | ✅ Working | 7.3 GiB usable (~140 MiB used at boot with Debian 13) |
 | **cpufreq (2 clusters)** | ✅ Working | `mediatek-cpufreq-hw` + LK-programmed LUT; A55 500 MHz–2.0 GHz, A78 500 MHz–2.2 GHz; LUT clipped to the board maximum |
 | **Thermal (LVTS)** | ✅ Working | 22 thermal zones (`cpu_big1`, `cpu_little1`, `gpu1`, …) |
-| **Touchscreen** | ✅ Working | FocalTech FT3519T on I2C0 `0x38`, MT-B 10 slots; `focaltech,x-max = <1057>` stretches the active area to 1080 px |
+| **Touchscreen** | ✅ Working | FocalTech FT3519T on I2C0 `0x38`, MT-B 10 slots; native controller coordinates (no software calibration) |
 | **Power / volume keys** | ✅ Working | VOL-DOWN via `mtk-kpd`; VOL-UP/POWER via the PMIC `mt6363_keys` module |
-| **Display (1080×2400 AMOLED, 60 Hz)** | ✅ Console only | Native `simpledrm` + `fbcon` (135×150 console, stride `4352` bytes / `1088` px, `memblock_mark_nomap(0xfe0c0000, 0x01f30000)`). No KMS and no hardware backlight; `beryl-screen off` is a software blackout |
-| **Software screen off** | ✅ Working | `beryl-screen {off,on,orbital}`: stops console/getty, unbinds fbcon and clears the framebuffer; AMOLED black pixels are off |
+| **Display (1080×2400 AMOLED)** | ✅ Console only | Native `simpledrm` + `fbcon` (`memblock_mark_nomap(0xfe0c0000, 0x01f30000)`). No KMS yet; the LK DSI stream runs at 60 Hz. |
+| **Hardware backlight / brightness** | ✅ Working | DCS `0x51/0x53` through the LK DSI video stream (VM command engine); `/sys/class/backlight/o17-38-0c-0a`, 0..4095 with a minimum of 16; `bl_power` = `0x28/0x10` screen off and `0x11/0x29` wake; Orbital's brightness slider works |
+| **Refresh rate** | ✅ 60 Hz today | Panel supports 60/90/120 Hz (vendor modes); LK/simpledrm currently runs 60 Hz (VFP 2452). 90/120 need KMS/FFC and a higher link rate (or DSC), still blocked |
+| **Software screen off** | ✅ Working | DCS `bl_power` is the preferred off/on path; `beryl-screen {off,on,orbital}` remains the software-blackout fallback |
 | **UFS Storage (Samsung 128 GB)** | ✅ Working | `ufs-mediatek` + `sd`, full 108 GB ext4 `userdata` (`/dev/sdc73`) |
 | **USB 2.0 Gadget (`musb-hdrc` + `phy-mtk-tphy`)** | ✅ Working | CDC-ECM USB Ethernet (`172.16.42.1/24`), OpenSSH over USB |
 | **Hardware Watchdog (`mtk-wdt`)** | ✅ Working | systemd owns `/dev/watchdog` (`RuntimeWatchdogSec=15`, mtk-wdt max is 31 s) with `CONFIG_WATCHDOG_SYSFS=y`; kernel auto-kick (`WATCHDOG_HANDLE_BOOT_ENABLED=y`) remains the boot-time fallback |
 | **Onboard Wi-Fi (MT6631 CONNAC 1.x)** | ✅ Working | `btif_drv` + `mtk_wifi_shim` + `wmt_drv` + `wmt_chrdev_wifi` + `wlan_drv_gen4m_6855` ported to Linux `7.4.0-rc6`. **Fully kernel-side**: ROM patch info resolved from `/vendor/firmware`, WMT/CONNSYS initialised by `wmt_drv` itself, WiFi powered on by the driver (`auto_power_on=1`) — no `wmt_loader`, no `wmt_launcher`, no custom bring-up script. Board NVRAM (real MAC + RF calibration) extracted from the stock `nvram` partition and loaded via `request_firmware` (`/vendor/firmware/WIFI_NVRAM.bin`), so the MAC is stable across boots. Modules auto-load through `modules-load.d`/`modprobe` dependencies; the network is managed by NetworkManager (which drives `wpa_supplicant` over D-Bus). Cold-boot verified: `wlan0` auto-associates, DHCP + DNS + HTTP/`apt` work. See `docs/WIFI_L1_PROGRESS.md` §6–§7 and `docs/SYSTEMD_DOCKER.md` |
-| **Battery / Charger (MT6375 on `i2c@11b20000`)** | ✅ Working | `drivers/mt6375_batt` ported driver: `/sys/class/power_supply/battery` exposes status/capacity/voltage/current/temp, and `charge_enable` gives switch-style charge stop/resume. Needs `kernel/patches/0002-i2c-mt65xx-mt6855-support.patch` so `i2c-mt65xx` probes (MT6855 has no mainline clock driver yet) |
+| **Battery / Charger (MT6375 on `i2c@11b20000`)** | ✅ Working | In-tree driver (`kernel/patches/0025` → `drivers/power/supply/mt6375_beryl.c`, `CONFIG_BATTERY_MT6375_BERYL=y`): `/sys/class/power_supply/battery` exposes status/capacity/voltage/current/temp, and `charge_enable` gives switch-style charge stop/resume. Needs `kernel/patches/0002-i2c-mt65xx-mt6855-support.patch` so `i2c-mt65xx` probes (MT6855 has no mainline clock driver yet) |
 | **Init / Service Manager** | ✅ Working | standard busybox initramfs (`mount` + `switch_root /sbin/init`) → systemd 257, udev, persistent journald, timesyncd, zram swap, PID-1 watchdog. See `docs/SYSTEMD_DOCKER.md` |
 | **Network Management** | ✅ Working | NetworkManager 1.52 + wpa_supplicant (nl80211) + `iw`. Wi-Fi and USB profiles preconfigured; `nmcli` manages `wlan0`, `iw` provides full nl80211 diagnostics |
 | **Docker** | ✅ Working | `docker.io` 26 (containerd/runc), overlay2 on the 108 GB ext4 userdata, nftables + legacy iptables, bridge/veth/macvlan/vxlan kernel support. See `docs/SYSTEMD_DOCKER.md` |
@@ -46,19 +48,23 @@ hardware backlight/KMS) and the GPU is blocked on unpublished firmware.
 ├── kernel/
 │   ├── UPSTREAM_BASE.txt                        # Upstream Linux 7.4.0-rc6 base commit
 │   ├── patches/
-│   │   ├── 0001-mt6855-beryl-mainline-7.4.patch # framebuffer nomap, T-PHY, UFS initcall workaround
-│   │   ├── 0002-i2c-mt65xx-mt6855-support.patch # i2c@11b20000 probe + 26 MHz fallback
+│   │   ├── 0001-mt6855-beryl-mainline-7.4.patch # framebuffer nomap, gated T-PHY quirk, UFS initcall workaround
+│   │   ├── 0002-i2c-mt65xx-mt6855-support.patch # i2c compat + MT6855-gated 26 MHz fallback
 │   │   ├── 0003–0013                            # pinctrl, LVTS/efuse, cpufreq, KPD, scpsys, I2C0 clocks
 │   │   ├── 0014–0015                            # FocalTech FT3519 touchscreen driver + Kconfig
 │   │   ├── 0016–0018                            # MT6375 TCPC + MUSB dual-role/default role
-│   │   └── wip/                                 # display/KMS/backlight/Goodix experiments (not applied)
+│   │   ├── 0019–0021                            # DT bindings: mt6983-i2c, mt6855 pinctrl/pmdomain
+│   │   ├── 0022–0024                            # MT6855 MIPI-TX PHY, DSI LK handover, o17 panel/backlight
+│   │   ├── 0025-power-supply-mt6375-beryl-battery.patch # built-in MT6375 battery/charger
+│   │   └── wip/                                 # KMS/DSC/Goodix experiments (not applied)
 │   ├── configs/
-│   │   └── mt6855_beryl_defconfig               # Working kernel .config
+│   │   └── mt6855_beryl_defconfig               # Minimal savedefconfig (config source of truth)
 │   └── dts/
 │       ├── stock_mt6855_beryl_simplefb.dts      # Working base DTB (SimpleFB 4352 stride, UFS, USB, WDT, CONNSYS)
 │       ├── live_mt6855_beryl.dts                # Reference copy of the live vendor DT
-│       ├── fragments/                           # Verified DTS fragments (pinctrl/cpufreq/keys/thermal/scpsys/usb/touch)
-│       ├── fragments-wip/                       # Display/backlight/Goodix experiments (not applied)
+│       ├── fragments/                           # Verified DTS fragments (pinctrl/cpufreq/keys/thermal/scpsys/usb/touch/backlight-panel)
+│       ├── fragments-base/                      # Source-merged into vendor_boot base (dsi0 clock stubs)
+│       ├── fragments-wip/                       # KMS/DSC/Goodix experiments (not applied)
 │       ├── mt6855.dtsi                          # Clean minimal SoC DTSI (WIP for upstreaming)
 │       └── mt6855-xiaomi-beryl.dts              # Clean minimal board DTS (WIP for upstreaming)
 ├── drivers/
@@ -87,15 +93,13 @@ hardware backlight/KMS) and the GPU is blocked on unpublished firmware.
 │   ├── build_kernel.sh                          # kernel Image -> boot-mainline.img (boot_a only)
 │   ├── build_initramfs.sh                       # init_boot-linux.img (busybox initramfs)
 │   ├── build_wifi_modules.sh                    # builds the 5 CONNAC/WMT modules (docker kbuild)
-│   ├── build_battery_module.sh                  # builds the MT6375 module (docker kbuild)
 │   ├── build_rtc_module.sh                      # builds the MT6685 RTC module (docker kbuild)
 │   ├── build_mt6363_keys.sh                     # builds the PMIC key module (docker kbuild)
 │   ├── build_mt6369_vtp.sh                      # builds the VTP regulator module (docker kbuild)
 │   ├── fetch_docker_cli.sh                      # arm64 docker CLI (trixie docker.io ships no CLI)
 │   ├── mkbootimg.py                             # AOSP boot image packer (header v4)
-│   ├── pack_mainline_images.py                  # boot_a / vendor_boot_a image packer
 │   ├── extract_mtk_wifi_nvram.py                # extracts board WIFI/BT NVRAM from the stock nvram partition
-│   └── dtb/                                     # builds vendor_boot_a / dtbo_a from stock DTB + fragments
+│   └── dtb/                                     # builds vendor_boot_a / dtbo_a (build-backlight.sh for DCS backlight)
 ├── docs/STATUS.md                               # verified working / partial / blocked matrix
 ├── docs/PORTING_NOTES.md                        # Hardware addresses, LK notes, and bringup log
 ├── docs/SYSTEMD_DOCKER.md                       # systemd / NetworkManager / Docker / RTC notes
@@ -125,7 +129,6 @@ scripts/prepare_kernel_tree.sh   # once per volume: base + patches + DTS
 scripts/build_kernel.sh          # Image + DTB -> prebuilt/, packs boot-mainline.img
 scripts/build_initramfs.sh       # busybox initramfs -> prebuilt/init_boot-linux.img
 scripts/build_wifi_modules.sh    # CONNAC/WMT stack -> prebuilt/modules
-scripts/build_battery_module.sh  # MT6375 -> prebuilt/modules
 scripts/build_rtc_module.sh      # MT6685 RTC -> prebuilt/modules
 scripts/build_mt6363_keys.sh     # PMIC keys -> prebuilt/modules
 scripts/build_mt6369_vtp.sh      # VTP regulator -> prebuilt/modules
@@ -134,17 +137,24 @@ rootfs/debian13/build_debian.sh  # systemd rootfs -> prebuilt/userdata-debian.im
 ```
 
 The kernel tree is kept in the `mt6855-linux-src` Docker volume, so rebuilds are
-incremental. `kernel/configs/mt6855_beryl_defconfig` is the source of truth and
-is re-synced after every build. `build_kernel.sh` produces the `boot_a` kernel
-Image only; the runtime DTB lives in `vendor_boot_a`/`dtbo_a` and is built from
-the stock images plus `kernel/dts/fragments/`:
+incremental. `kernel/configs/mt6855_beryl_defconfig` is a curated savedefconfig
+and the source of truth; it is not auto-regenerated because
+`make savedefconfig` drops `CONFIG_INET/UNIX/IPV6` and the thermal stack.
+`build_kernel.sh` produces the `boot_a` kernel
+Image only; the runtime DTB lives in `vendor_boot_a`/`dtbo_a`.  The current
+display/backlight setup needs the dsi0 clock stubs from
+`kernel/dts/fragments-base/backlight/` and the DCS panel fragment, so use:
 
 ```sh
 DTBO_IMAGE=$PWD/prebuilt/stock-dtbo_a.img \
-  scripts/dtb/build-flashables.sh
+  scripts/dtb/build-backlight.sh
 ```
 
-See `scripts/dtb/README.md` for the path A/B details and prerequisites.
+`scripts/dtb/build-flashables.sh` is still the plain path for non-display DT
+changes.  See `scripts/dtb/README.md` for the path A/B details and the stock
+`dtbo_a` prerequisite.  The kernel side is patches `0022`–`0024`
+(PHY / DSI handover / panel backlight) plus the display options in
+`kernel/configs/mt6855_beryl_defconfig`.
 
 ---
 

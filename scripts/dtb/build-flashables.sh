@@ -3,7 +3,6 @@
 #
 #   path A: dtbo_a  - stock DTBO entry + appended feature fragments
 #   path B: vendor_boot_a - base DTB + feature fragments (dtbo_a stays stock)
-#   path C: runtime overlay .dtbo (kernel-API / legacy configfs fallback)
 #
 # Both A and B are built so the supervisor can pick one.  The manifest prints
 # the exact fastboot commands and the recovery commands.
@@ -12,7 +11,7 @@
 #   scripts/dtb/build-flashables.sh               # kernel/dts/fragments (working set)
 #   scripts/dtb/build-flashables.sh \
 #       --fragment-dir kernel/dts/fragments/touch --fragment-dir kernel/dts/fragments/keys
-#   scripts/dtb/build-flashables.sh --skip-dtbo --skip-runtime
+#   scripts/dtb/build-flashables.sh --skip-dtbo --skip-vendor-boot
 #
 # Requires local dtc/fdtdump/python3.  Does not run docker, make or flash.
 set -euo pipefail
@@ -28,7 +27,6 @@ DTBO_PAD=$((0x800000))
 FRAG_ARGS=()
 DO_DTBO=1
 DO_VENDOR=1
-DO_RUNTIME=1
 
 die() { echo "build-flashables: $*" >&2; exit 1; }
 say() { echo "build-flashables: $*" >&2; }
@@ -45,7 +43,6 @@ while [[ $# -gt 0 ]]; do
         --fragment) FRAG_ARGS+=(--fragment "$2"); shift 2 ;;
         --skip-dtbo) DO_DTBO=0; shift ;;
         --skip-vendor-boot) DO_VENDOR=0; shift ;;
-        --skip-runtime) DO_RUNTIME=0; shift ;;
         -h|--help) usage 0 ;;
         *) die "unknown argument: $1" ;;
     esac
@@ -215,7 +212,8 @@ if [[ "$DO_VENDOR" -eq 1 ]]; then
     if [[ ${#SAFE_FRAGS[@]} -eq 0 ]]; then
         say "path B: no base-safe fragments; the image will carry the pristine base DTB"
     fi
-    "$SCRIPT_DIR/merge-dts.sh" "${MERGE_B_ARGS[@]+"${MERGE_B_ARGS[@]}"}" \
+    "$SCRIPT_DIR/merge-dts.sh" --base "$BASE_DTS" \
+        "${MERGE_B_ARGS[@]+"${MERGE_B_ARGS[@]}"}" \
         --out-dir "$VB_DIR" --name beryl-merged
 
     python3 "$SCRIPT_DIR/pack-dtbo.py" \
@@ -237,7 +235,14 @@ kernel.rcutree.enable_rcu_lazy=1
 kernel.rcupdate.rcu_cpu_stall_cputime=1
 EOF
 
-    VENDOR_CMDLINE="bootopt=64S3,32N2,64N2 bootconfig console=tty0 clk_ignore_unused pd_ignore_unused ignore_loglevel ramoops.mem_address=0x48090000 ramoops.mem_size=0xe0000 ramoops.pmsg_size=0x80000 ramoops.console_size=0x40000"
+    # fw_devlink=permissive: the MT6855 DTS references clock providers
+    # (topckgen/infracfg/mmsys) that have no mainline driver yet, so the
+    # default "on" parks every consumer until the 10 s deferred-probe
+    # timeout.  That single timeout delayed i2c, PMIC and WMT init by
+    # ~10 s at boot.  Permissive keeps the device links but probes
+    # immediately; drivers that really need a supplier still return
+    # -EPROBE_DEFER themselves.  Remove once clk-mt6855 exists.
+    VENDOR_CMDLINE="bootopt=64S3,32N2,64N2 bootconfig console=tty0 clk_ignore_unused pd_ignore_unused fw_devlink=permissive ignore_loglevel ramoops.mem_address=0x48090000 ramoops.mem_size=0xe0000 ramoops.pmsg_size=0x80000 ramoops.console_size=0x40000"
     python3 "$ROOT/scripts/mkbootimg.py" \
         --header_version 4 \
         --pagesize 0x00001000 \
@@ -267,6 +272,7 @@ cmdline = img[28:2076].split(b"\0")[0].decode()
 hsz, dtbsz = struct.unpack("<II", img[2096:2104])
 assert hv == 4 and pg == 4096 and hsz == 2128, (hv, pg, hsz)
 assert "clk_ignore_unused" in cmdline and "pd_ignore_unused" in cmdline
+assert "fw_devlink=permissive" in cmdline
 off = pg + ((vrsize + pg - 1) // pg) * pg
 dt = img[off:off + dtbsz]
 magic, total, hsize, esize, cnt, eoff, pgsz, ver = struct.unpack(">8I", dt[:32])
@@ -278,68 +284,6 @@ print(f"path B verified: vendor_ramdisk={vrsize} dtb_size={dtbsz} "
       f"dtb_sha256={hashlib.sha256(blob).hexdigest()[:16]}")
 PY
     say "path B: $OUT_DIR/vendor_boot-mainline-merged.img ($(sha256_file "$OUT_DIR/vendor_boot-mainline-merged.img"))"
-fi
-
-# ===========================================================================
-# path C: runtime overlay blob
-# ===========================================================================
-if [[ "$DO_RUNTIME" -eq 1 ]]; then
-    say "=== path C: runtime overlay ==="
-    RT_DIR="$OUT_DIR/runtime"
-    mkdir -p "$RT_DIR"
-    if [[ ${#FRAGS[@]} -eq 0 ]]; then
-        say "no fragments: skipping runtime overlay"
-    else
-        python3 "$SCRIPT_DIR/dtsfrag.py" make-plugin --output "$RT_DIR/beryl-runtime.dts" \
-            --fragments "${FRAGS[@]}"
-        if ! dtc -@ -I dts -O dtb -o "$RT_DIR/beryl-runtime.dtbo" \
-                "$RT_DIR/beryl-runtime.dts" 2> "$RT_DIR/dtc.log"; then
-            cat "$RT_DIR/dtc.log" >&2
-            die "runtime overlay does not compile"
-        fi
-        # every target must exist in the live tree's __symbols__.  A local
-        # work/recon/live-fdt.dtb (dumped from the running device) is
-        # preferred; otherwise compile the tracked copy of the live DT.
-        LIVE_DTB="$ROOT/work/recon/live-fdt.dtb"
-        if [[ ! -f "$LIVE_DTB" ]]; then
-            LIVE_DTB="$TMP/live-fdt.dtb"
-            if ! dtc -@ -I dts -O dtb -o "$LIVE_DTB" \
-                    "$ROOT/kernel/dts/live_mt6855_beryl.dts" \
-                    2> "$TMP/live-fdt-dtc.log"; then
-                cat "$TMP/live-fdt-dtc.log" >&2
-                die "tracked live DTS does not compile"
-            fi
-        fi
-        python3 - "$RT_DIR/beryl-runtime.dtbo" "$LIVE_DTB" <<'PY'
-import sys
-import fdtlib
-ov = fdtlib.load(sys.argv[1])
-live = fdtlib.load(sys.argv[2])
-ll, lm = live.labels(), live.node_map()
-bad = []
-for n in ov.root.children:
-    if not n.name.startswith("fragment@"):
-        continue
-    t = n.props.get("target")
-    tp = n.props.get("target-path")
-    if t is not None and t[:4] == b"\xff\xff\xff\xff":
-        # unresolved fixups are normal in a plugin blob; check via __fixups__
-        pass
-    if tp is not None:
-        path = tp.rstrip(b"\0").decode()
-        if path not in lm:
-            bad.append(f"path {path}")
-f = ov.root.child("__fixups__")
-if f:
-    for label, raw in f.props.items():
-        if label not in ll:
-            bad.append(f"&{label}")
-if bad:
-    raise SystemExit("runtime overlay targets missing from live DTB: " + ", ".join(bad))
-print(f"path C verified: {sum(1 for n in ov.root.children if n.name.startswith('fragment@'))} fragments, all targets present in live DTB")
-PY
-        say "path C: $RT_DIR/beryl-runtime.dtbo ($(sha256_file "$RT_DIR/beryl-runtime.dtbo"))"
-    fi
 fi
 
 # ===========================================================================
@@ -367,7 +311,6 @@ MANIFEST="$OUT_DIR/MANIFEST.txt"
              "$OUT_DIR/dtbo_a-canary-test.img" \
              "$OUT_DIR/dtbo_a-beryl.img" \
              "$OUT_DIR/vendor_boot-mainline-merged.img" \
-             "$OUT_DIR/runtime/beryl-runtime.dtbo" \
              "$OUT_DIR/vendor-boot/beryl-merged.dtb"; do
         if [[ -f "$f" ]]; then
             echo "  ${f#$ROOT/}  $(stat -f%z "$f" 2>/dev/null || stat -c%s "$f") bytes  sha256 $(sha256_file "$f")"
@@ -417,13 +360,6 @@ RECOVERY (known-good state):
   fastboot flash dtbo_a        prebuilt/stock-dtbo_a.img
   fastboot flash vendor_boot_a prebuilt/vendor_boot-mainline.img
   fastboot reboot
-
-Runtime overlay (does NOT work on 7.4.0-rc6: configfs interface removed):
-  mount -t configfs none /sys/kernel/config
-  mkdir /sys/kernel/config/device-tree/overlays/beryl
-  cat scripts/dtb/out/runtime/beryl-runtime.dtbo \
-      > /sys/kernel/config/device-tree/overlays/beryl/dtbo
-  # remove: rmdir /sys/kernel/config/device-tree/overlays/beryl
 EOF
 } > "$MANIFEST"
 

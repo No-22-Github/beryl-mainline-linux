@@ -1,8 +1,8 @@
 #!/bin/bash
 # Build the out-of-tree MT6369 VTP regulator module against the kernel tree in
 # the mt6855-linux-src Docker volume and install it into prebuilt/modules.
-# Same pattern as scripts/build_mt6363_keys.sh, build_battery_module.sh and
-# build_rtc_module.sh (bind-mounted scratch dir; the .ko is only a few tens of
+# Same pattern as scripts/build_mt6363_keys.sh and
+# scripts/build_rtc_module.sh (bind-mounted scratch dir; the .ko is only a few tens of
 # KB, so no docker cp is needed).
 #
 # Usage: scripts/build_mt6369_vtp.sh

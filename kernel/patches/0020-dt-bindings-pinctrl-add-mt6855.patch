@@ -1,0 +1,12 @@
+diff --git a/Documentation/devicetree/bindings/pinctrl/mediatek,mt65xx-pinctrl.yaml b/Documentation/devicetree/bindings/pinctrl/mediatek,mt65xx-pinctrl.yaml
+index 1468c6f87..8551273c1 100644
+--- a/Documentation/devicetree/bindings/pinctrl/mediatek,mt65xx-pinctrl.yaml
++++ b/Documentation/devicetree/bindings/pinctrl/mediatek,mt65xx-pinctrl.yaml
+@@ -19,6 +19,7 @@ properties:
+       - mediatek,mt2712-pinctrl
+       - mediatek,mt6392-pinctrl
+       - mediatek,mt6397-pinctrl
++      - mediatek,mt6855-pinctrl
+       - mediatek,mt7623-pinctrl
+       - mediatek,mt8127-pinctrl
+       - mediatek,mt8135-pinctrl

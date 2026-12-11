@@ -29,10 +29,10 @@ KDIR_VOL=${KDIR_VOL:-mt6855-linux-src}
 
 mkdir -p "$BASE" "$OUT"
 
-for f in "$OUT/modules/wlan_drv_gen4m_6855.ko" "$OUT/modules/mt6375_beryl.ko"; do
+for f in "$OUT/modules/wlan_drv_gen4m_6855.ko"; do
     [ -f "$f" ] || {
         echo "missing $f" >&2
-        echo "run scripts/build_wifi_modules.sh and scripts/build_battery_module.sh first" >&2
+        echo "run scripts/build_wifi_modules.sh first" >&2
         exit 1
     }
 done
@@ -83,7 +83,8 @@ tar xf /work/debian-base.tar -C /tmp/rootfs
 echo "--- overlay /etc and /usr"
 cp -a /overlay-etc/. /tmp/rootfs/etc/
 cp -a /overlay-usr/. /tmp/rootfs/usr/
-chmod 755 /tmp/rootfs/usr/local/sbin/beryl-resize /tmp/rootfs/usr/local/sbin/beryl-console
+chmod 755 /tmp/rootfs/usr/local/sbin/beryl-resize /tmp/rootfs/usr/local/sbin/beryl-console \
+    /tmp/rootfs/usr/local/sbin/beryl-screen /tmp/rootfs/usr/local/sbin/beryl-usb-gadget
 chmod 600 /tmp/rootfs/etc/NetworkManager/system-connections/*.nmconnection 2>/dev/null || true
 chmod 644 /tmp/rootfs/etc/udev/rules.d/99-beryl-usb0.rules
 
