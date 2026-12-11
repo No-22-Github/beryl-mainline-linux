@@ -14,7 +14,7 @@ new file mode 100644
 index 000000000..255aba802
 --- /dev/null
 +++ b/drivers/phy/mediatek/phy-mtk-mipi-dsi-mt6855.c
-@@ -0,0 +1,229 @@
+@@ -0,0 +1,244 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * MediaTek MT6855 (Dimensity 700-class) MIPI DSI TX PHY
@@ -50,6 +50,7 @@ index 000000000..255aba802
 +#include <linux/math64.h>
 +#include <linux/module.h>
 +#include <linux/phy/phy.h>
++#include <linux/preempt.h>
 +#include <linux/platform_device.h>
 +#include <linux/wordpart.h>
 +
@@ -106,6 +107,20 @@ index 000000000..255aba802
 +#define MT6855_LANE_CON_OFF_TIEL	0x3fff0180
 +#define MT6855_LANE_CON_OFF		0x3fff0100
 +
++/*
++ * The first modeset may run from the fbcon takeover path, which disables
++ * preemption (legacy printk spinning).  usleep_range() there triggers
++ * "scheduling while atomic"; the PLL timings still have to be met, so
++ * busy-wait in atomic context and sleep normally otherwise.
++ */
++static void mt6855_mipi_tx_delay(unsigned int us)
++{
++	if (in_atomic())
++		udelay(us);
++	else
++		usleep_range(us, us + 10);
++}
++
 +static int mtk_mipi_tx_pll_enable(struct clk_hw *hw)
 +{
 +	struct mtk_mipi_tx *mipi_tx = mtk_mipi_tx_from_clk_hw(hw);
@@ -154,19 +169,19 @@ index 000000000..255aba802
 +
 +	/* BG_CORE_EN=1, PAD_TIEL_SEL=1, wait for the bandgap to settle */
 +	writel(MT6855_LANE_CON_BG_TIEL, base + MIPITX_LANE_CON);
-+	usleep_range(500, 600);
++	mt6855_mipi_tx_delay(500);
 +	/* release PAD_TIEL_SEL */
 +	writel(MT6855_LANE_CON_BG, base + MIPITX_LANE_CON);
 +
 +	/* step 1: SDM power on, then de-isolate */
 +	mtk_phy_set_bits(base + MIPITX_PLL_PWR, AD_DSI_PLL_SDM_PWR_ON);
-+	usleep_range(30, 100);
++	mt6855_mipi_tx_delay(50);
 +	mtk_phy_clear_bits(base + MIPITX_PLL_PWR, AD_DSI_PLL_SDM_ISO_EN);
 +
 +	writel(lower_32_bits(pcw_calc), base + MIPITX_PLL_CON0);
 +	mtk_phy_update_field(base + MIPITX_PLL_CON1, RG_DSI_PLL_POSDIV, txdiv0);
 +	mtk_phy_set_bits(base + MIPITX_PLL_CON1, RG_DSI_PLL_EN);
-+	usleep_range(50, 100);
++	mt6855_mipi_tx_delay(50);
 +
 +	/* vendor: "should write bit8 to set SW_ANA_CK_EN here" (bit0 of 0x60) */
 +	mtk_phy_set_bits(base + MIPITX_SW_CTRL_CON4, DSI_SW_ANA_CK_EN);

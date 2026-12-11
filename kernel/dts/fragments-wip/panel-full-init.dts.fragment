@@ -22,6 +22,11 @@
 	led-en-gpios = <&pio 161 0>;
 	status = "okay";
 	/* no xiaomi,lk-handover: full reset + init is required to clear DSC */
+	/*
+	 * DSC: the DDIC only displays the compressed stream.  No
+	 * xiaomi,dsc property: the panel driver always enables DSC and
+	 * publishes its drm_dsc_config to the DSI host.
+	 */
 };
 
 /* The vendor fallback/alternate panel on VC 1 must stay disabled. */

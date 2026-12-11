@@ -1,0 +1,147 @@
+diff --git a/drivers/gpu/drm/mediatek/mtk_drm_drv.h b/drivers/gpu/drm/mediatek/mtk_drm_drv.h
+index d48da019a..fcafbcd76 100644
+--- a/drivers/gpu/drm/mediatek/mtk_drm_drv.h
++++ b/drivers/gpu/drm/mediatek/mtk_drm_drv.h
+@@ -81,4 +81,8 @@ extern struct platform_driver mtk_dsi_driver;
+ extern struct platform_driver mtk_ethdr_driver;
+ extern struct platform_driver mtk_mdp_rdma_driver;
+ extern struct platform_driver mtk_padding_driver;
++
++struct drm_dsc_config;
++const struct drm_dsc_config *mtk_dsi_get_dsc(struct device *dev);
++
+ #endif /* MTK_DRM_DRV_H */
+diff --git a/drivers/gpu/drm/mediatek/mtk_dsi.c b/drivers/gpu/drm/mediatek/mtk_dsi.c
+index 223022ea0..3495b6ee6 100644
+--- a/drivers/gpu/drm/mediatek/mtk_dsi.c
++++ b/drivers/gpu/drm/mediatek/mtk_dsi.c
+@@ -19,6 +19,7 @@
+ #include <video/mipi_display.h>
+ #include <video/videomode.h>
+ 
++#include <drm/display/drm_dsc.h>
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_bridge.h>
+ #include <drm/drm_bridge_connector.h>
+@@ -77,6 +78,11 @@
+ #define PACKED_PS_18BIT_RGB666		1
+ #define LOOSELY_PS_24BIT_RGB666		2
+ #define PACKED_PS_24BIT_RGB888		3
++/*
++ * Not part of mainline's 2-bit DSI_PS_SEL: the vendor encodes the
++ * DSC-compressed pixel stream as 5 in PSCTRL[19:16].
++ */
++#define PS_SEL_COMPRESSED		5
+ 
+ #define DSI_VSA_NL		0x20
+ #define DSI_VBP_NL		0x24
+@@ -236,6 +242,7 @@ struct mtk_dsi {
+ 	bool enabled;
+ 	bool lanes_ready;
+ 	bool lk_handover;
++	const struct drm_dsc_config *dsc;
+ 	u32 irq_data;
+ 	wait_queue_head_t irq_wait_queue;
+ 	const struct mtk_dsi_driver_data *driver_data;
+@@ -251,6 +258,22 @@ static inline struct mtk_dsi *host_to_dsi(struct mipi_dsi_host *h)
+ 	return container_of(h, struct mtk_dsi, host);
+ }
+ 
++/*
++ * The display controller's DSC encoder consumes the same configuration the
++ * panel published through dsi->dsc; the CRTC queries it via the DSI
++ * component device.
++ */
++const struct drm_dsc_config *mtk_dsi_get_dsc(struct device *dev)
++{
++	struct mtk_dsi *dsi;
++
++	if (dev->driver != &mtk_dsi_driver.driver)
++		return NULL;
++
++	dsi = dev_get_drvdata(dev);
++	return dsi ? dsi->dsc : NULL;
++}
++
+ static void mtk_dsi_mask(struct mtk_dsi *dsi, u32 offset, u32 mask, u32 data)
+ {
+ 	u32 temp = readl(dsi->regs + offset);
+@@ -408,10 +431,32 @@ static void mtk_dsi_rxtx_control(struct mtk_dsi *dsi)
+ 	writel(regval, dsi->regs + DSI_TXRX_CTRL);
+ }
+ 
++static unsigned int mtk_dsi_dsc_line_bytes(const struct mtk_dsi *dsi)
++{
++	return dsi->dsc->slice_width * dsi->dsc->slice_count;
++}
++
+ static void mtk_dsi_ps_control(struct mtk_dsi *dsi, bool config_vact)
+ {
+ 	u32 dsi_buf_bpp, ps_val, ps_wc, vact_nl;
+ 
++	if (dsi->dsc) {
++		/*
++		 * DSC: the compressed stream is one chunk per slice, i.e.
++		 * slice_width * slice_count bytes per line, and PS_SEL selects
++		 * the compressed stream.
++		 */
++		ps_wc = FIELD_PREP(DSI_PS_WC, mtk_dsi_dsc_line_bytes(dsi));
++		ps_val = ps_wc | FIELD_PREP(GENMASK(19, 16), PS_SEL_COMPRESSED);
++		if (config_vact) {
++			vact_nl = FIELD_PREP(VACT_NL, dsi->vm.vactive);
++			writel(vact_nl, dsi->regs + DSI_VACT_NL);
++			writel(ps_wc, dsi->regs + DSI_HSTX_CKL_WC);
++		}
++		writel(ps_val, dsi->regs + DSI_PSCTRL);
++		return;
++	}
++
+ 	if (dsi->format == MIPI_DSI_FMT_RGB565)
+ 		dsi_buf_bpp = 2;
+ 	else
+@@ -583,6 +628,14 @@ static void mtk_dsi_config_vdo_timing_per_line_lp(struct mtk_dsi *dsi)
+ static void mtk_dsi_config_vdo_timing(struct mtk_dsi *dsi)
+ {
+ 	struct videomode *vm = &dsi->vm;
++	u32 width = vm->hactive;
++
++	/*
++	 * With DSC, SIZE_CON describes the compressed line in 3-byte units
++	 * (1080 compressed bytes -> 360).
++	 */
++	if (dsi->dsc)
++		width = mtk_dsi_dsc_line_bytes(dsi) / 3;
+ 
+ 	writel(vm->vsync_len, dsi->regs + DSI_VSA_NL);
+ 	writel(vm->vback_porch, dsi->regs + DSI_VBP_NL);
+@@ -591,7 +644,7 @@ static void mtk_dsi_config_vdo_timing(struct mtk_dsi *dsi)
+ 
+ 	if (dsi->driver_data->has_size_ctl)
+ 		writel(FIELD_PREP(DSI_HEIGHT, vm->vactive) |
+-			FIELD_PREP(DSI_WIDTH, vm->hactive),
++			FIELD_PREP(DSI_WIDTH, width),
+ 			dsi->regs + DSI_SIZE_CON);
+ 
+ 	if (dsi->driver_data->support_per_frame_lp)
+@@ -1052,6 +1105,7 @@ static int mtk_dsi_host_attach(struct mipi_dsi_host *host,
+ 	dsi->lanes = device->lanes;
+ 	dsi->format = device->format;
+ 	dsi->mode_flags = device->mode_flags;
++	dsi->dsc = device->dsc;
+ 	dsi->next_bridge = devm_drm_of_get_bridge(dev, dev->of_node, 1, 0);
+ 	if (IS_ERR(dsi->next_bridge)) {
+ 		ret = PTR_ERR(dsi->next_bridge);
+@@ -1510,9 +1564,10 @@ static const struct mtk_dsi_driver_data mt8188_dsi_driver_data = {
+  * mediatek_v2/mtk_dsi.c:9834-9852, mt6855_dsi_driver_data.
+  *
+  * The D-PHY (mipi_tx) accepts up to 2500 Mbps/lane (vendor
+- * mediatek_v2/mtk_mipi_tx.c:1639), so raise the per-lane limit accordingly;
+- * the panel's 1080x2400@60 mode needs 367718 kHz * 24 bpp / 4 lanes =
+- * 2206308 kHz per lane (uncompressed RGB888; mainline has no DSC support).
++ * mediatek_v2/mtk_mipi_tx.c:1639), so raise the per-lane limit accordingly.
++ * The advertised 1080x2400@60 mode (htotal 1260, vtotal 2432) runs the DSI
++ * link at 183859 kHz * 24 bpp / 4 lanes = 1.103 Gbit/s per lane, the
++ * vendor-proven rate; the DSC-compressed payload itself is 8 bpp.
+  *
+  * has_shadow_ctl = false: the vendor's mt6855 DSI data sets
+  * need_bypass_shadow = false, and with no CMDQ there is no shadow commit;

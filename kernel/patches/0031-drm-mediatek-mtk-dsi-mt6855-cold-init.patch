@@ -66,13 +66,13 @@
 +	/*
 +	 * LK handover: the bootloader left the DSI engine streaming into the
 +	 * panel.  Take the engine over *before* the PHY PLL is re-programmed:
-+	 * stop it, select command mode and reset it.  Re-programming the PLL
-+	 * under a live video stream is the most likely way to wedge the DSI
-+	 * engine (and then the unbounded DSI_BUSY loop in mtk_dsi_irq()).
++	 * stop it, reset it and select command mode, which is what the
++	 * panel-init DCS writes need (video mode is set later by
++	 * mtk_output_dsi_enable()).
 +	 */
 +	mtk_dsi_stop(dsi);
-+	mtk_dsi_set_cmd_mode(dsi);
 +	mtk_dsi_reset_engine(dsi);
++	mtk_dsi_set_cmd_mode(dsi);
 +
 +	ret = clk_set_rate(dsi->hs_clk, dsi->data_rate);
 +	if (ret < 0) {
@@ -85,7 +85,10 @@
  	mtk_dsi_enable(dsi);
  
  	if (dsi->driver_data->has_shadow_ctl)
-@@ -748,10 +779,10 @@
+@@ -747,11 +778,13 @@
+ 	mtk_dsi_config_vdo_timing(dsi);
++	/* The reset above leaves an unknown mode; panel init needs cmd mode. */
++	mtk_dsi_set_cmd_mode(dsi);
  	mtk_dsi_set_interrupt_enable(dsi);
  
  	return 0;

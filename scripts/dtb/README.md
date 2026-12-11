@@ -42,7 +42,27 @@ DTBO_IMAGE=$PWD/prebuilt/stock-dtbo_a.img \
   scripts/dtb/build-flashables.sh
 ```
 
-背光 DTB（vendor_boot 需要 dsi0 的 fixed-clock 桩）：
+KMS route 2（DSC）DTB（当前显示路径）：
+
+```sh
+DTBO_IMAGE=$PWD/prebuilt/stock-dtbo_a.img \
+  scripts/dtb/build-kms.sh
+```
+
+`build-kms.sh` 先把 `kernel/dts/fragments-wip/kms/dts.fragment` source-merge 进
+stock base（删除 `iommus`/`power-domains`/`mboxes`/GCE，补 mmsys/OVL0/DSC0/
+DSI0 的 fixed-clock 桩和 OF graph），再用普通工作片段（除 `backlight-panel`）
+加 `panel-full-init.dts.fragment` 构建：
+
+- **path B**（vendor_boot）：KMS base + base-safe 工作片段（touch 仍走 dtbo）；
+- **path A**（dtbo_a）：stock entry + `panel-full-init`（compatible、`led-en`、
+  不带 `xiaomi,lk-handover`）。
+
+输出在 `scripts/dtb/out/kms/`，不会覆盖 `scripts/dtb/out/` 下的回退镜像。
+`backlight-panel` 片段会禁用 `dispsys_config` 并设置 handover，不能和 KMS
+一起用。
+
+背光回退 DTB（vendor_boot 需要 dsi0 的 fixed-clock 桩）：
 
 ```sh
 DTBO_IMAGE=$PWD/prebuilt/stock-dtbo_a.img \
@@ -172,6 +192,8 @@ shasum -a 256 scripts/dtb/out/*.img
 
 ## WIP
 
-`kernel/dts/fragments-wip/` 是显示/背光/Goodix 实验片段，**不在默认目录**，
-不要和 `kernel/dts/fragments/` 一起传给 `--fragment-dir`。相关补丁见
+`kernel/dts/fragments-wip/` 里的 `kms/` 和 `panel-full-init` 由
+`build-kms.sh` 专用（source-merge / dtbo），**不要**再和
+`kernel/dts/fragments/` 一起传给普通 `--fragment-dir`。其余片段
+（`dsi-panel`、`touch-goodix`）是历史参考，见
 `kernel/patches/wip/README.md`。

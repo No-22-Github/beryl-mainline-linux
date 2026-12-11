@@ -69,6 +69,13 @@
 		clock-output-names = "mm_disp_rdma0";
 	};
 
+	mm_disp_dsc_clk: clock-mm-disp-dsc {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <435000000>;
+		clock-output-names = "mm_disp_dsc";
+	};
+
 	mm_disp_dsi0_clk: clock-mm-disp-dsi0 {
 		compatible = "fixed-clock";
 		#clock-cells = <0>;
@@ -159,12 +166,17 @@
 };
 
 /* --------------------------------------------------------------------- OVL0 */
+/*
+ * Route 2: OVL0 -> DSC0 -> DSI0.  The vendor runs this panel only with DSC
+ * (8 bpp, two 540x40 slices); the uncompressed RDMA path stays black on the
+ * DDIC.  OVL0 is the blender/plane source, DSC0 the encoder, and the
+ * MAIN0_SOUT path feeds DSI0 (see the mmsys routes).
+ */
 &disp_ovl0 {
 	/delete-property/ iommus;
 	/delete-property/ interconnects;
 	/delete-property/ interconnect-names;
 
-	/* devm_clk_get(dev, NULL) only, only the first clock is used */
 	clocks = <&mm_disp_ovl0_clk>;
 
 	ports {
@@ -183,19 +195,22 @@
 			reg = <1>;
 			ovl0_out: endpoint@0 {
 				reg = <0>;
-				remote-endpoint = <&rdma0_in>;
+				remote-endpoint = <&dsc0_in>;
 			};
 		};
 	};
 };
 
 /* -------------------------------------------------------------------- RDMA0 */
+/* Not used in the DSC path; keep it disabled so it is not a component. */
 &disp_rdma0 {
-	/delete-property/ iommus;
-	/delete-property/ interconnects;
-	/delete-property/ interconnect-names;
+	status = "disabled";
+};
 
-	clocks = <&mm_disp_rdma0_clk>;
+/* ---------------------------------------------------------------- DSC wrap0 */
+&disp_dsc_wrap0 {
+	clocks = <&mm_disp_dsc_clk>;
+	status = "okay";
 
 	ports {
 		#address-cells = <1>;
@@ -203,7 +218,7 @@
 
 		port@0 {
 			reg = <0>;
-			rdma0_in: endpoint@0 {
+			dsc0_in: endpoint@0 {
 				reg = <0>;
 				remote-endpoint = <&ovl0_out>;
 			};
@@ -211,7 +226,7 @@
 
 		port@1 {
 			reg = <1>;
-			rdma0_out: endpoint@0 {
+			dsc0_out: endpoint@0 {
 				reg = <0>;
 				remote-endpoint = <&dsi_in>;
 			};
@@ -228,6 +243,11 @@
 	 * ("engine", "digital", "hs").
 	 */
 	clocks = <&mm_disp_dsi0_clk>, <&mm_dsi_clk>, <&mipi_tx_config0>;
+	/*
+	 * No xiaomi,dsc here: the panel driver publishes its
+	 * struct drm_dsc_config through dsi->dsc and mtk_dsi derives the
+	 * PS_WC/PS_SEL/SIZE_CON programming from it at attach time.
+	 */
 
 	/*
 	 * DDP graph input marker.  The stock dtbo_a fragment@9 already adds
@@ -248,7 +268,7 @@
 		port@2 {
 			reg = <2>;
 			dsi_in: endpoint {
-				remote-endpoint = <&rdma0_out>;
+				remote-endpoint = <&dsc0_out>;
 			};
 		};
 	};

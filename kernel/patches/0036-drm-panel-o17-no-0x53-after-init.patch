@@ -1,0 +1,20 @@
+diff --git a/drivers/gpu/drm/panel/panel-o17-38-0c-0a.c b/drivers/gpu/drm/panel/panel-o17-38-0c-0a.c
+index 04ccfa3e7..347eab9ef 100644
+--- a/drivers/gpu/drm/panel/panel-o17-38-0c-0a.c
++++ b/drivers/gpu/drm/panel/panel-o17-38-0c-0a.c
+@@ -306,6 +306,15 @@ static void o17_panel_init(struct o17_panel *ctx)
+ 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_SET_DISPLAY_ON);
+ 	/* LK has a final 10 ms delay after display on. */
+ 	mipi_dsi_msleep(&dsi_ctx, 10);
++
++	/*
++	 * The init already programmed 0x53/0x51.  Do not force another 0x53
++	 * write on the first brightness update: 0x53 0x28 right after 0x29 is
++	 * suspected to blank the panel on this DDIC (the vendor only writes
++	 * 0x53 when switching HBM modes, not on every brightness write).
++	 */
++	ctx->hbm_known = true;
++	ctx->hbm_on = false;
+ }
+ 
+ static int o17_panel_prepare(struct drm_panel *panel)

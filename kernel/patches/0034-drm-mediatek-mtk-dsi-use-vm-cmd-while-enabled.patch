@@ -1,0 +1,52 @@
+diff --git a/drivers/gpu/drm/mediatek/mtk_dsi.c b/drivers/gpu/drm/mediatek/mtk_dsi.c
+index a81f807c5..223022ea0 100644
+--- a/drivers/gpu/drm/mediatek/mtk_dsi.c
++++ b/drivers/gpu/drm/mediatek/mtk_dsi.c
+@@ -1200,7 +1200,7 @@ static ssize_t mtk_dsi_vm_cmd_write(struct mtk_dsi *dsi,
+ 				    const struct mipi_dsi_msg *msg)
+ {
+ 	const u8 *tx = msg->tx_buf;
+-	u32 con, val;
++	u32 con, inten, val;
+ 	unsigned int i, block;
+ 	int ret;
+ 
+@@ -1244,7 +1244,12 @@ static ssize_t mtk_dsi_vm_cmd_write(struct mtk_dsi *dsi,
+ 		return -EOPNOTSUPP;
+ 	}
+ 
+-	/* The mainline IRQ handler must never see a VM command completion. */
++	/*
++	 * Mask the mainline IRQ while the command is injected, but restore it
++	 * afterwards: in KMS mode the same host is used for DCS reads and
++	 * panel init, and leaving INTEN at 0 breaks every IRQ wait.
++	 */
++	inten = readl(dsi->regs + DSI_INTEN);
+ 	writel(0, dsi->regs + DSI_INTEN);
+ 
+ 	if (msg->tx_len > 2) {
+@@ -1278,12 +1283,14 @@ static ssize_t mtk_dsi_vm_cmd_write(struct mtk_dsi *dsi,
+ 	ret = readl_poll_timeout(dsi->regs + DSI_INTSTA, val,
+ 				 val & VM_CMD_DONE_INT_FLAG, 100, 100000);
+ 	if (ret) {
++		writel(inten, dsi->regs + DSI_INTEN);
+ 		dev_err_ratelimited(dsi->host.dev,
+ 				    "lk-handover: VM cmd 0x%02x timed out (INTSTA=0x%08x)\n",
+ 				    tx[0], val);
+ 		return ret;
+ 	}
+ 
++	writel(inten, dsi->regs + DSI_INTEN);
+ 	return msg->tx_len;
+ }
+ 
+@@ -1306,7 +1313,8 @@ static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
+ 	 * video-mode command engine.  Reads need BTA and a powered host, so
+ 	 * reject them.
+ 	 */
+-	if (dsi->lk_handover && !dsi->refcount) {
++	if ((dsi->lk_handover && !dsi->refcount) ||
++	    (dsi->enabled && !MTK_DSI_HOST_IS_READ(msg->type))) {
+ 		if (MTK_DSI_HOST_IS_READ(msg->type))
+ 			return -EOPNOTSUPP;
+ 		return mtk_dsi_vm_cmd_write(dsi, msg);

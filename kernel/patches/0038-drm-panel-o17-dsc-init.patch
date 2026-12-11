@@ -1,0 +1,177 @@
+diff --git a/drivers/gpu/drm/panel/Kconfig b/drivers/gpu/drm/panel/Kconfig
+index f8fd02a0f..cfab2304c 100644
+--- a/drivers/gpu/drm/panel/Kconfig
++++ b/drivers/gpu/drm/panel/Kconfig
+@@ -769,11 +769,14 @@ config DRM_PANEL_O17_38_0C_0A
+ 	depends on OF
+ 	depends on DRM_MIPI_DSI
+ 	depends on BACKLIGHT_CLASS_DEVICE
++	select DRM_DISPLAY_HELPER
++	select DRM_DISPLAY_DSC_HELPER
+ 	help
+ 	  Say Y here to enable support for the 1080x2400 4-lane DSI
+ 	  AMOLED panel named "o17_38_0c_0a" as found on the Xiaomi
+ 	  Redmi Note 14 5G (beryl).  The panel is a video-mode panel
+-	  with panel-side DCS brightness control (no PWM backlight).
++	  with panel-side DCS brightness control (no PWM backlight) and
++	  requires a DSC-compressed DSI stream.
+ 
+ 	  To compile this driver as a module, choose M here.
+ 
+diff --git a/drivers/gpu/drm/panel/panel-o17-38-0c-0a.c b/drivers/gpu/drm/panel/panel-o17-38-0c-0a.c
+index 15fa104c3..8e72ca12b 100644
+--- a/drivers/gpu/drm/panel/panel-o17-38-0c-0a.c
++++ b/drivers/gpu/drm/panel/panel-o17-38-0c-0a.c
+@@ -23,6 +23,8 @@
+ 
+ #include <video/mipi_display.h>
+ 
++#include <drm/display/drm_dsc.h>
++#include <drm/display/drm_dsc_helper.h>
+ #include <drm/drm_mipi_dsi.h>
+ #include <drm/drm_modes.h>
+ #include <drm/drm_panel.h>
+@@ -40,6 +42,60 @@
+  */
+ #define O17_MIN_BRIGHTNESS		16
+ 
++/*
++ * DSC parameters (vendor ext_params_fhd_60.dsc_params).  The DDIC only
++ * accepts a DSC-compressed stream, so DSC 1.1 / 8 bpp / two 540x40 slices is
++ * always enabled; the DSI host derives PS_WC, PS_SEL and SIZE_CON from this
++ * structure and the PPS sent to the panel is packed from it.
++ *
++ * The same numbers program the DISP_DSC encoder in mtk_disp_dsc_mt6855.c;
++ * keep the two tables in sync when changing the panel.
++ *
++ * rc_range_params are { min_qp, max_qp, bpg_offset }.
++ */
++static const struct drm_dsc_config o17_dsc_config = {
++	.dsc_version_major	= 1,
++	.dsc_version_minor	= 1,
++	.line_buf_depth		= 9,
++	.bits_per_component	= 8,
++	.convert_rgb		= true,
++	.block_pred_enable	= true,
++	.slice_count		= 2,
++	.slice_width		= 540,
++	.slice_height		= 40,
++	.slice_chunk_size	= 540,
++	.pic_width		= 1080,
++	.pic_height		= 2400,
++	.bits_per_pixel		= 8 << 4,
++	.rc_tgt_offset_high	= 3,
++	.rc_tgt_offset_low	= 3,
++	.rc_edge_factor		= 6,
++	.rc_quant_incr_limit0	= 11,
++	.rc_quant_incr_limit1	= 11,
++	.initial_xmit_delay	= 512,
++	.initial_dec_delay	= 526,
++	.initial_scale_value	= 32,
++	.scale_increment_interval = 989,
++	.scale_decrement_interval = 7,
++	.first_line_bpg_offset	= 12,
++	.nfl_bpg_offset		= 631,
++	.slice_bpg_offset	= 651,
++	.initial_offset		= 6144,
++	.final_offset		= 4336,
++	.flatness_min_qp	= 3,
++	.flatness_max_qp	= 12,
++	.rc_model_size		= 8192,
++	.rc_buf_thresh		= {
++		14, 28, 42, 56, 70, 84, 98, 105, 112, 119, 121, 123, 125, 126,
++	},
++	.rc_range_params	= {
++		{ 0,  4,  2 }, { 0,  4,  0 }, { 1,  5,  0 }, { 1,  6, 62 },
++		{ 3,  7, 60 }, { 3,  7, 58 }, { 3,  7, 56 }, { 3,  8, 56 },
++		{ 3,  9, 56 }, { 3, 10, 54 }, { 5, 11, 54 }, { 5, 12, 52 },
++		{ 5, 13, 52 }, { 7, 13, 52 }, { 13, 15, 52 },
++	},
++};
++
+ struct o17_panel {
+ 	struct drm_panel panel;
+ 	struct mipi_dsi_device *dsi;
+@@ -49,6 +105,8 @@ struct o17_panel {
+ 	struct gpio_desc *led_en_gpio;
+ 	struct backlight_device *backlight;
+ 	struct dentry *debugfs_dir;
++	struct drm_dsc_config dsc;
++	struct drm_dsc_picture_parameter_set pps;
+ 	bool lk_handover;
+ 	bool prepared;
+ 	bool enabled;
+@@ -113,23 +171,12 @@ static void o17_debugfs_remove(void *data)
+ 	debugfs_remove_recursive(data);
+ }
+ 
+-/*
+- * Send the vendor DSC enable + PPS.  Mainline 7.4.0-rc6 has no DSC support in
+- * mtk_dsi, so this is off by default: with the DDIC in DSC mode it would try
+- * to decode an uncompressed stream.  Enable only once the DSI host can emit
+- * DSC-compressed video.
+- */
+-static bool o17_enable_dsc;
+-module_param_named(dsc, o17_enable_dsc, bool, 0444);
+-MODULE_PARM_DESC(dsc, "Send the vendor DSC enable/PPS sequence (needs host DSC support)");
+-
+ /*
+  * Vendor: lcm_panel_fhd60_init() (dsi_panel_o17_38_0c_0a_fhdp_vdo.c:509-625).
+  * 89 commands / 367 command+payload bytes including the DSC unlock/enable/PPS
+- * block; 85 commands / 269 bytes with it skipped (default).  Commands < 0xb0
+- * go out as DCS writes, >= 0xb0 as generic writes, matching
+- * lcm_dcs_write() (:302-320).  Verified byte-for-byte against the vendor
+- * table with a script; do not reorder.
++ * block.  Commands < 0xb0 go out as DCS writes, >= 0xb0 as generic writes,
++ * matching lcm_dcs_write() (:302-320).  Verified byte-for-byte against the
++ * vendor table with a script; do not reorder.
+  */
+ static void o17_panel_init(struct o17_panel *ctx)
+ {
+@@ -153,25 +200,11 @@ static void o17_panel_init(struct o17_panel *ctx)
+ 	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb2, 0x01, 0x31);
+ 	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
+ 
+-	if (o17_enable_dsc) {
+-		/* DSC (vendor :523-538, PPS payload from mtk_panel_params) */
+-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x9f, 0xa5, 0xa5);
+-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x9d, 0x01);
+-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x9e,
+-			0x11, 0x00, 0x00, 0x89, 0x30, 0x80, 0x09, 0x60,
+-			0x04, 0x38, 0x00, 0x28, 0x02, 0x1c, 0x02, 0x1c,
+-			0x02, 0x00, 0x02, 0x0e, 0x00, 0x20, 0x03, 0xdd,
+-			0x00, 0x07, 0x00, 0x0c, 0x02, 0x77, 0x02, 0x8b,
+-			0x18, 0x00, 0x10, 0xf0, 0x03, 0x0c, 0x20, 0x00,
+-			0x06, 0x0b, 0x0b, 0x33, 0x0e, 0x1c, 0x2a, 0x38,
+-			0x46, 0x54, 0x62, 0x69, 0x70, 0x77, 0x79, 0x7b,
+-			0x7d, 0x7e, 0x01, 0x02, 0x01, 0x00, 0x09, 0x40,
+-			0x09, 0xbe, 0x19, 0xfc, 0x19, 0xfa, 0x19, 0xf8,
+-			0x1a, 0x38, 0x1a, 0x78, 0x1a, 0xb6, 0x2a, 0xf6,
+-			0x2b, 0x34, 0x2b, 0x74, 0x3b, 0x74, 0x6b, 0xf4,
+-			0x00);
+-		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x9f, 0x5a, 0x5a);
+-	}
++	/* DSC (vendor :523-538): enable, upload the PPS, close the unlock */
++	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x9f, 0xa5, 0xa5);
++	mipi_dsi_compression_mode_multi(&dsi_ctx, true);
++	mipi_dsi_picture_parameter_set_multi(&dsi_ctx, &ctx->pps);
++	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x9f, 0x5a, 0x5a);
+ 
+ 	/* brightness control (0x21 for the 60 Hz/FFC mode, vendor :539-543) */
+ 	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
+@@ -655,6 +688,15 @@ static int o17_panel_probe(struct mipi_dsi_device *dsi)
+ 
+ 	ctx->dsi = dsi;
+ 
++	/*
++	 * The DDIC only accepts a DSC-compressed stream.  Publish the config to
++	 * the DSI host (mtk_dsi derives PS_WC/PS_SEL/SIZE_CON from it) and
++	 * pre-pack the PPS that every init sequence uploads.
++	 */
++	ctx->dsc = o17_dsc_config;
++	drm_dsc_pps_payload_pack(&ctx->pps, &ctx->dsc);
++	dsi->dsc = &ctx->dsc;
++
+ 	/*
+ 	 * "xiaomi,lk-handover": the bootloader already initialized the panel
+ 	 * and its DSI stream is live.  Do not drive any panel GPIO (ASK, do

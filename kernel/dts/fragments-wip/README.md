@@ -1,20 +1,27 @@
-# WIP DTS 片段（不要使用）
+# WIP DTS 片段
 
-这些片段只用于显示/背光实验，**不在** `scripts/dtb/build-flashables.sh` 的默认
-片段目录里（默认只读 `kernel/dts/fragments/`）。它们与
-`kernel/patches/wip/` 的实验补丁配套，不能和当前工作内核一起交付。
+KMS **route 2（DSC，60 Hz）**已经在真机上跑通，`kms/dts.fragment` 和
+`panel-full-init.dts.fragment` 现在由 `scripts/dtb/build-kms.sh` 使用（不是
+`build-flashables.sh` 的默认片段目录）。目录名 `fragments-wip` 是历史遗留。
+其余片段仍是实验/历史参考。
 
-| 片段 | 用途 | 风险 |
+| 片段 | 用途 | 状态 |
 | --- | --- | --- |
-| `dsi-panel.dts.fragment` | 把 DSI0 接到 `o17_38_0c_0a` panel | 需要 panel/DSI 驱动；在 LK live DSC 流上会硬挂 |
-| `panel-full-init.dts.fragment` | 完整 panel reset/init 序列 | 会破坏 LK 已初始化的 DSI 状态，整机无 USB/Wi-Fi |
+| `kms/dts.fragment` | mmsys/clock/OVL0/DSC0/DSI0 节点，删除 `iommus`/`power-domains`/GCE | ✅ 被 `build-kms.sh` source-merge，route 2 DSC 已验证 |
+| `panel-full-init.dts.fragment` | panel compatible、`led-en-gpios`、不带 `lk-handover`、DSC 由 panel 驱动发布 | ✅ 被 `build-kms.sh` 作为 dtbo 片段使用 |
+| `dsi-panel.dts.fragment` | 旧的 DSI0 + panel 片段（仍带 `xiaomi,lk-handover`） | 参考；KMS 用上面的 full-init |
 | `touch-goodix.dts.fragment` | Goodix GT9896S（SPI3） | **型号错误**；实际是 FocalTech FT3519T（I2C0），已放弃 |
-| `kms/dts.fragment` | mediatek-drm/mmsys/DSI 的 MT6855 节点 | 完整 KMS modeset 会重配 DSI/PHY，硬挂 |
 
-原来的 `backlight.dts.fragment` 已晋升为工作片段：
-`kernel/dts/fragments/backlight-panel/dts.fragment`（dtbo path A）+ 基座时钟桩
-`kernel/dts/fragments-base/backlight/dts.fragment`（vendor_boot path B），
+背光回退片段已晋升：
+
+- `kernel/dts/fragments/backlight-panel/dts.fragment`（dtbo path A）
+- `kernel/dts/fragments-base/backlight/dts.fragment`（vendor_boot path B）
+
 由 `scripts/dtb/build-backlight.sh` 构建，已真机验证亮度/关屏可用。
 
-使用前先读 `docs/STATUS.md` §4 和 `kernel/patches/wip/README.md`；实验前备份
-`boot_a`、`dtbo_a`、`vendor_boot_a`，并准备 fastboot 恢复路径。
+KMS 和 handover 两套片段**不能混用**：`backlight-panel` 会禁用
+`dispsys_config` 并设置 `xiaomi,lk-handover`，而 KMS 需要 `dispsys_config`
+和完整 panel reset/init。
+
+实验前备份 `boot_a`、`dtbo_a`、`vendor_boot_a`；细节见
+`docs/STATUS.md` §3.2/§4 和 `kernel/patches/wip/README.md`。

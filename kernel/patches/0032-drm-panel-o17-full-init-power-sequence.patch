@@ -1,0 +1,78 @@
+diff --git a/drivers/gpu/drm/panel/panel-o17-38-0c-0a.c b/drivers/gpu/drm/panel/panel-o17-38-0c-0a.c
+index 9426ee3b5..bc216616b 100644
+--- a/drivers/gpu/drm/panel/panel-o17-38-0c-0a.c
++++ b/drivers/gpu/drm/panel/panel-o17-38-0c-0a.c
+@@ -249,6 +249,8 @@ static int o17_panel_prepare(struct drm_panel *panel)
+ 	}
+ 
+ 	/* vendor :770-817: VCI on, 20 ms, reset pulse, init */
++	if (ctx->led_en_gpio)
++		gpiod_set_value_cansleep(ctx->led_en_gpio, 0);
+ 	if (ctx->vddi_gpio)
+ 		gpiod_set_value_cansleep(ctx->vddi_gpio, 1);
+ 	if (ctx->vci_gpio) {
+@@ -553,7 +555,7 @@ static int o17_panel_probe(struct mipi_dsi_device *dsi)
+ 		.brightness = 1024,
+ 		.power = BACKLIGHT_POWER_ON,
+ 	};
+-	enum gpiod_flags gpio_flags;
++	enum gpiod_flags reset_flags, vddi_flags, vci_flags, led_flags;
+ 	int ret;
+ 
+ 	ctx = devm_drm_panel_alloc(dev, struct o17_panel, panel,
+@@ -570,14 +572,31 @@ static int o17_panel_probe(struct mipi_dsi_device *dsi)
+ 	 * not touch) and skip the init sequence in prepare().
+ 	 */
+ 	ctx->lk_handover = device_property_read_bool(dev, "xiaomi,lk-handover");
+-	gpio_flags = ctx->lk_handover ? GPIOD_ASIS : GPIOD_OUT_HIGH;
++	if (ctx->lk_handover) {
++		/* Never touch any panel GPIO in handover mode. */
++		reset_flags = GPIOD_ASIS;
++		vddi_flags = GPIOD_ASIS;
++		vci_flags = GPIOD_ASIS;
++		led_flags = GPIOD_ASIS;
++	} else {
++		/*
++		 * Match the vendor power order: VCI on -> 20 ms -> reset
++		 * pulse -> init -> LED_EN on.  Request VCI and LED_EN low so
++		 * probe() does not power the panel before prepare(); reset is
++		 * deasserted (high); VDDI is never toggled.
++		 */
++		reset_flags = GPIOD_OUT_HIGH;
++		vddi_flags = GPIOD_OUT_HIGH;
++		vci_flags = GPIOD_OUT_LOW;
++		led_flags = GPIOD_OUT_LOW;
++	}
+ 
+ 	/*
+ 	 * Live DT: reset-gpios = <&pio 95 0>, vddi-gpios = <&pio 162 0>,
+ 	 * vci-gpios = <&pio 183 0>.  The vendor driver uses raw GPIO levels:
+ 	 * 1 = out of reset, so the reset pulse is 1 -> 0 (10 ms) -> 1.
+ 	 */
+-	ctx->reset_gpio = devm_gpiod_get(dev, "reset", gpio_flags);
++	ctx->reset_gpio = devm_gpiod_get(dev, "reset", reset_flags);
+ 	if (IS_ERR(ctx->reset_gpio))
+ 		return dev_err_probe(dev, PTR_ERR(ctx->reset_gpio),
+ 				     "failed to get reset-gpios\n");
+@@ -586,18 +605,18 @@ static int o17_panel_probe(struct mipi_dsi_device *dsi)
+ 	 * VDDI is never toggled by the vendor driver (all vddi handling is
+ 	 * commented out at :744-752 and :779-787); keep the I/O rail on.
+ 	 */
+-	ctx->vddi_gpio = devm_gpiod_get_optional(dev, "vddi", gpio_flags);
++	ctx->vddi_gpio = devm_gpiod_get_optional(dev, "vddi", vddi_flags);
+ 	if (IS_ERR(ctx->vddi_gpio))
+ 		return dev_err_probe(dev, PTR_ERR(ctx->vddi_gpio),
+ 				     "failed to get vddi-gpios\n");
+ 
+-	ctx->vci_gpio = devm_gpiod_get_optional(dev, "vci", gpio_flags);
++	ctx->vci_gpio = devm_gpiod_get_optional(dev, "vci", vci_flags);
+ 	if (IS_ERR(ctx->vci_gpio))
+ 		return dev_err_probe(dev, PTR_ERR(ctx->vci_gpio),
+ 				     "failed to get vci-gpios\n");
+ 
+ 	/* LCM LED/EL power enable, actively driven by vendor mtkfb (GPIO161) */
+-	ctx->led_en_gpio = devm_gpiod_get_optional(dev, "led-en", gpio_flags);
++	ctx->led_en_gpio = devm_gpiod_get_optional(dev, "led-en", led_flags);
+ 	if (IS_ERR(ctx->led_en_gpio))
+ 		return dev_err_probe(dev, PTR_ERR(ctx->led_en_gpio),
+ 				     "failed to get led-en-gpios\n");

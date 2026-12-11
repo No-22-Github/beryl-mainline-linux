@@ -324,7 +324,7 @@ RECOMMENDED ORDER (lowest risk first; dtbo_a stays stock for step 1):
      fastboot getvar has-slot:dtbo         # sanity: yes/no
 
   1. vendor_boot_a (base-safe fragments only; LK re-applies the stock dtbo):
-       fastboot flash vendor_boot_a scripts/dtb/out/vendor_boot-mainline-merged.img
+       fastboot flash vendor_boot_a @OUTDIR@/vendor_boot-mainline-merged.img
        fastboot reboot
        # Carries exactly the "path B safe fragments" listed above (base-owned
        # changes such as thermal's resets delete).  touch/dsi-panel and any
@@ -333,20 +333,20 @@ RECOMMENDED ORDER (lowest risk first; dtbo_a stays stock for step 1):
        #   prebuilt/vendor_boot-mainline.img
 
   2. Canary A (unsigned but otherwise stock DTBO - tests signature policy):
-       fastboot flash dtbo_a scripts/dtb/out/dtbo_a-repacked-stock.img
+       fastboot flash dtbo_a @OUTDIR@/dtbo_a-repacked-stock.img
        fastboot reboot
        # expect normal boot; if it fails, restore stock dtbo (below) and keep
        # only the vendor_boot path.
 
   3. Canary B (adds /linux,test-node via target-path - tests path targets):
-       fastboot flash dtbo_a scripts/dtb/out/dtbo_a-canary-test.img
+       fastboot flash dtbo_a @OUTDIR@/dtbo_a-canary-test.img
        fastboot reboot
        # expect boot; verify:
        #   ls /sys/firmware/devicetree/base/linux,test-node
        #   cat /sys/firmware/devicetree/base/linux,test-node/compatible
 
   4. Full dtbo_a (all feature fragments, appended after fragment@46):
-       fastboot flash dtbo_a scripts/dtb/out/dtbo_a-beryl.img
+       fastboot flash dtbo_a @OUTDIR@/dtbo_a-beryl.img
        fastboot reboot
        # dtbo_a replaces the MTK-signed image.  Delete directives are not
        # expressible in overlays; they are commented out in the generated
@@ -362,6 +362,11 @@ RECOVERY (known-good state):
   fastboot reboot
 EOF
 } > "$MANIFEST"
+
+# The recommended flash commands must point at this build's output directory
+# (the KMS build uses scripts/dtb/out/kms, not the default scripts/dtb/out).
+OUTREL=${OUT_DIR#"$ROOT"/}
+perl -pi -e "s|\@OUTDIR\@|$OUTREL|g" "$MANIFEST"
 
 say "manifest: $MANIFEST"
 say "done (not flashed)"
