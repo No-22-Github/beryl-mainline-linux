@@ -5,10 +5,11 @@ Mainline Linux (`7.4.0-rc6`) + **Debian 13 (Trixie) ARM64** port for **Xiaomi Re
 Runs pure native ARM64 Linux directly on bare metal with **zero Android userspace**, full 108 GB UFS storage, 1080×2400 AMOLED console, USB CDC-ECM Ethernet, working onboard Wi-Fi (`wlan0`), touchscreen, keys, cpufreq and thermal sensors.
 
 The kernel is upstream Linux `7.4.0-rc6` plus the documented patch series in
-`kernel/patches/0001`–`0025` and ported out-of-tree Wi-Fi modules. For the
+`kernel/patches/0001`–`0039` and ported out-of-tree Wi-Fi modules. For the
 verified feature matrix, build/flash commands and known blockers, see
-[`docs/STATUS.md`](docs/STATUS.md); display is still `simpledrm`-only (no
-hardware backlight/KMS) and the GPU is blocked on unpublished firmware.
+[`docs/STATUS.md`](docs/STATUS.md); display is KMS route 2 (DSC) at 60 Hz
+(compressed 8 bpp) with the LK-handover/`simpledrm` path as fallback, and the GPU
+is blocked on unpublished firmware.
 
 ---
 
@@ -22,9 +23,9 @@ hardware backlight/KMS) and the GPU is blocked on unpublished firmware.
 | **Thermal (LVTS)** | ✅ Working | 22 thermal zones (`cpu_big1`, `cpu_little1`, `gpu1`, …) |
 | **Touchscreen** | ✅ Working | FocalTech FT3519T on I2C0 `0x38`, MT-B 10 slots; native controller coordinates (no software calibration) |
 | **Power / volume keys** | ✅ Working | VOL-DOWN via `mtk-kpd`; VOL-UP/POWER via the PMIC `mt6363_keys` module |
-| **Display (1080×2400 AMOLED)** | ✅ Console only | Native `simpledrm` + `fbcon` (`memblock_mark_nomap(0xfe0c0000, 0x01f30000)`). No KMS yet; the LK DSI stream runs at 60 Hz. |
-| **Hardware backlight / brightness** | ✅ Working | DCS `0x51/0x53` through the LK DSI video stream (VM command engine); `/sys/class/backlight/o17-38-0c-0a`, 0..4095 with a minimum of 16; `bl_power` = `0x28/0x10` screen off and `0x11/0x29` wake; Orbital's brightness slider works |
-| **Refresh rate** | ✅ 60 Hz today | Panel supports 60/90/120 Hz (vendor modes); LK/simpledrm currently runs 60 Hz (VFP 2452). 90/120 need KMS/FFC and a higher link rate (or DSC), still blocked |
+| **Display (1080×2400 AMOLED)** | ✅ KMS 60 Hz | `mediatek-drm` KMS route 2: OVL0→DSC0→DSI0, DSC 1.1/8bpp/2 slices, `mediatekdrmfb` console, 1080×2400@60. `simpledrm` stays as an fb1 fallback. |
+| **Hardware backlight / brightness** | ✅ Working | DCS `0x51/0x53` through the panel driver (KMS or LK handover); `/sys/class/backlight/o17-38-0c-0a`, 0..4095 with a minimum of 16; `bl_power` = `0x28/0x10` screen off and `0x11/0x29` wake; Orbital's brightness slider works |
+| **Refresh rate** | ✅ 60 Hz | Panel supports 60/90/120 Hz; KMS route 2 DSC runs 60 Hz. 90/120 Hz is deferred on purpose: without a GPU (all rendering is CPU/software) the gain is small, and the DDIC needs panel FFC tables plus a cold power cycle to leave the high-rate trim state |
 | **Software screen off** | ✅ Working | DCS `bl_power` is the preferred off/on path; `beryl-screen {off,on,orbital}` remains the software-blackout fallback |
 | **UFS Storage (Samsung 128 GB)** | ✅ Working | `ufs-mediatek` + `sd`, full 108 GB ext4 `userdata` (`/dev/sdc73`) |
 | **USB 2.0 Gadget (`musb-hdrc` + `phy-mtk-tphy`)** | ✅ Working | CDC-ECM USB Ethernet (`172.16.42.1/24`), OpenSSH over USB |
@@ -56,7 +57,8 @@ hardware backlight/KMS) and the GPU is blocked on unpublished firmware.
 │   │   ├── 0019–0021                            # DT bindings: mt6983-i2c, mt6855 pinctrl/pmdomain
 │   │   ├── 0022–0024                            # MT6855 MIPI-TX PHY, DSI LK handover, o17 panel/backlight
 │   │   ├── 0025-power-supply-mt6375-beryl-battery.patch # built-in MT6375 battery/charger
-│   │   └── wip/                                 # KMS/DSC/Goodix experiments (not applied)
+│   │   ├── 0026–0039                            # KMS: mmsys/mutex/OVL/RDMA/DSI cold-init, DSC encoder, panel init
+│   │   └── wip/                                 # DSC/PQ0/Goodix experiments (not applied)
 │   ├── configs/
 │   │   └── mt6855_beryl_defconfig               # Minimal savedefconfig (config source of truth)
 │   └── dts/
@@ -99,7 +101,7 @@ hardware backlight/KMS) and the GPU is blocked on unpublished firmware.
 │   ├── fetch_docker_cli.sh                      # arm64 docker CLI (trixie docker.io ships no CLI)
 │   ├── mkbootimg.py                             # AOSP boot image packer (header v4)
 │   ├── extract_mtk_wifi_nvram.py                # extracts board WIFI/BT NVRAM from the stock nvram partition
-│   └── dtb/                                     # builds vendor_boot_a / dtbo_a (build-backlight.sh for DCS backlight)
+│   └── dtb/                                     # builds vendor_boot_a / dtbo_a (build-kms.sh for KMS, build-backlight.sh for fallback)
 ├── docs/STATUS.md                               # verified working / partial / blocked matrix
 ├── docs/PORTING_NOTES.md                        # Hardware addresses, LK notes, and bringup log
 ├── docs/SYSTEMD_DOCKER.md                       # systemd / NetworkManager / Docker / RTC notes
@@ -142,8 +144,17 @@ and the source of truth; it is not auto-regenerated because
 `make savedefconfig` drops `CONFIG_INET/UNIX/IPV6` and the thermal stack.
 `build_kernel.sh` produces the `boot_a` kernel
 Image only; the runtime DTB lives in `vendor_boot_a`/`dtbo_a`.  The current
-display/backlight setup needs the dsi0 clock stubs from
-`kernel/dts/fragments-base/backlight/` and the DCS panel fragment, so use:
+KMS route 2 DSC display setup uses the mmsys fragment
+(`kernel/dts/fragments-wip/kms/`) source-merged into the base plus the
+`panel-full-init` dtbo fragment:
+
+```sh
+DTBO_IMAGE=$PWD/prebuilt/stock-dtbo_a.img \
+  scripts/dtb/build-kms.sh     # -> scripts/dtb/out/kms/
+```
+
+For the fallback LK-handover/backlight setup use the dsi0 clock stubs from
+`kernel/dts/fragments-base/backlight/` and the DCS panel fragment:
 
 ```sh
 DTBO_IMAGE=$PWD/prebuilt/stock-dtbo_a.img \
@@ -152,8 +163,8 @@ DTBO_IMAGE=$PWD/prebuilt/stock-dtbo_a.img \
 
 `scripts/dtb/build-flashables.sh` is still the plain path for non-display DT
 changes.  See `scripts/dtb/README.md` for the path A/B details and the stock
-`dtbo_a` prerequisite.  The kernel side is patches `0022`–`0024`
-(PHY / DSI handover / panel backlight) plus the display options in
+`dtbo_a` prerequisite.  The kernel side is patches `0022`–`0039`
+(PHY / DSI handover / panel / KMS DSC) plus the display options in
 `kernel/configs/mt6855_beryl_defconfig`.
 
 ---

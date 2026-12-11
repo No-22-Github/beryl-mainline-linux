@@ -10,11 +10,13 @@
 
 这台机器现在可以当一台**无 Android、纯主线内核的 Debian 小主机**使用：
 systemd、USB SSH、Wi-Fi STA、Docker、RTC/看门狗/zram/NTP、触摸、按键、
-cpufreq、温度传感器都工作；Orbital 用 simpledrm + Qt 软件渲染也能跑。
+cpufreq、温度传感器都工作；`mediatek-drm` KMS **route 2（DSC，60 Hz）**
+已经点亮，Orbital 跑在 `mediatekdrmfb` 上。
 
-**还不是一台完整的手机**：没有 KMS/DRM 面板（DSI/panel 仍由 LK 留下的状态
-驱动），没有 GPU、蓝牙、音频、摄像头、传感器、GNSS、红外和蜂窝。背光/亮度
-已通过 LK DSI handover 工作（DCS `0x51/0x53`），关屏用 DCS `0x28/0x10`。
+**还不是一台完整的手机**：没有 GPU、蓝牙、音频、摄像头、传感器、GNSS、
+红外和蜂窝；90/120 Hz 暂缓（无 GPU，纯 CPU 渲染收益很小）。背光/亮度
+通过 DCS `0x51/0x53`，关屏用 DCS `0x28/0x10`；LK handover + `simpledrm`
+仍是回退路径。
 
 ## 2. 已验证可用
 
@@ -33,10 +35,11 @@ cpufreq、温度传感器都工作；Orbital 用 simpledrm + Qt 软件渲染也�
 | Docker | ✅ | `docker.io` 26 + containerd/runc，overlay2，cgroup v2，nftables/iptables；108 GB ext4 userdata |
 | 硬件 RTC | ✅ | MT6685，`rtc0`，读/设时间；`beryl-hwclock.service` 关机保存；依赖 `softdep mt6685_rtc pre: wmt_drv` |
 | 看门狗 / zram / NTP | ✅ | systemd 持有 `/dev/watchdog0`，15 s；zram0 zstd；timesyncd |
-| 控制台显示 | ✅ | `simpledrm` + `fbcon`，1080×2400；无 KMS；当前 LK DSI 流为 60 Hz |
-| 硬件背光 / 亮度 | ✅ | DCS `0x51/0x53` 经 LK DSI handover；`/sys/class/backlight/o17-38-0c-0a`，0..4095（最小 16）；`bl_power` = `0x28/0x10` 关屏、`0x11/0x29` 唤醒；Orbital 亮度滑条可用 |
-| Orbital | ✅ | `linuxfb` + `QT_QUICK_BACKEND=software`，simpledrm；触摸和软键盘可用；空闲时 CPU 约 2% |
-| 软件关屏 | ✅ | `beryl-screen off/on/orbital` 仍是兜底；有背光时用 `bl_power` / Orbital 的 screen off 做真 DCS 关屏 |
+| 控制台显示 | ✅ | KMS route 2 DSC：`mediatek-drm` + `mediatekdrmfb`，1080×2400@60，DSC 8bpp（OVL0→DSC0→DSI0）；`simpledrm` 仍注册为 fb1 作为回退 |
+| KMS/DRM (OVL0→DSC0→DSI0) | ✅ | `card0-DSI-1` connected/enabled；OVL0 4 层、DSC0 encoder、DSI0 burst 模式；fixed-clock 桩、无 IOMMU/CMDQ；详见 §3.2 |
+| 硬件背光 / 亮度 | ✅ | DCS `0x51/0x53`；KMS 下由 panel 驱动直接发 DCS，handover 模式仍可用；`/sys/class/backlight/o17-38-0c-0a`（0..4095，最小 16）；`bl_power` 真关屏/唤醒 |
+| Orbital | ✅ | `linuxfb` + `QT_QUICK_BACKEND=software`，KMS `mediatekdrmfb`；触摸和软键盘可用；DPMS 不可用（fbdev 客户端没有 DRM master），screen off 走 backlight |
+| 软件关屏 | ✅ | `beryl-screen off/on/orbital`；有背光时用 `bl_power` / Orbital 的 screen off 做真 DCS 关屏 |
 
 ## 3. 部分可用 / 有前提
 
@@ -51,17 +54,42 @@ cpufreq、温度传感器都工作；Orbital 用 simpledrm + Qt 软件渲染也�
 
 ### 3.2 显示 / 亮度
 
-- 当前显示的像素仍来自 LK 初始化好的 DSI 视频流，内核用 `simpledrm` 映射
-  framebuffer；没有 `mediatek-drm` KMS。
-- 硬件背光已可用：`kernel/patches/0024` 的面板驱动在 `xiaomi,lk-handover`
-  模式下不重配 DSI，只通过 DSI VM command engine 发 DCS `0x51/0x53`，
-  注册 `/sys/class/backlight/o17-38-0c-0a`（0..4095，最小 16）。
-  `bl_power=1` 发 `0x28/0x10` 真关屏，`0` 发 `0x11/0x29` 唤醒。
-- 暖重启后 DDIC 可能仍处于 DCS sleep：驱动 probe 时按 `screen_on=false`
-  处理，第一次 backlight 更新会重发 `0x11/0x29`（dmesg 里可见
-  `panel-o17-38-0c-0a ... wake DDIC (0x11/0x29)`）。
-- 没有 DRM DPMS；面板是 Samsung `S6E8FC3X01`（LK 名 `s6e8fc3`），
-  1080×2400，4 lane，LK 保持 DSC 开启，主线 `mtk_dsi` 没有 DSC 支持。
+**Route 2 DSC（当前，真机已验证 60 Hz）**：OVL0 → DSC0 → DSI0。
+
+- `mediatek-drm` 绑定 OVL0、DSC0、DSI0，`card0-DSI-1` = connected，
+  mode 1080×2400@60（clock 183859 kHz，vtotal 2432），
+  `mediatekdrmfb` 接管 console；`simpledrm` 保留为 fb1 回退。
+- 面板只接受 **DSC 压缩流**：route 1 的 1.103 Gbit/s 无压缩 KMS
+  （OVL0→RDMA0→DSI0，白 framebuffer）在 DDIC 上仍纯黑，已确认不可行。
+- DSC 配置：vendor `mtk_disp_dsc.c` 的 encoder 序列，参数不再写死在
+  encoder 里——panel 持有 `struct drm_dsc_config` 并通过 `dsi->dsc` 发布，
+  `mtk_dsi` 从中推导 `PS_WC/PS_SEL/SIZE_CON`，`mtk_crtc`/`mtk_ddp_comp`
+  把同一个配置传给 DSC encoder（DSC 1.1，8 bpp，2×540×40 slice，
+  chunk 540）。`DSC_CON=0x10081`（DSC_EN + UFOE_SEL），
+  DSI `PS_WC=1080`、`PS_SEL=5`，`SIZE_CON=2400×360`（压缩行）。
+- DT：`disp_dsc_wrap0` 使用 fixed-clock 桩，OVL0→DSC0→DSI0 的
+  PQ0/DSC_WRAP0/MAIN0 mux 写进 `mt6855-mmsys` route 表；panel init 用
+  `mipi_dsi_compression_mode_multi()` +
+  `mipi_dsi_picture_parameter_set_multi()` 发 `0x9D/0x9E`（PPS 由
+  `drm_dsc_pps_payload_pack()` 生成，与 vendor 的 89 字节逐字节一致）。
+- 冷启动 panel 走 full reset + DSC init，不带 `xiaomi,lk-handover`；
+  DSI 引擎由内核 stop/reset 后重新配置。
+- 硬件背光由 panel 驱动发 DCS `0x51/0x53`；`bl_power=1` 发
+  `0x28/0x10` 真关屏，`0` 发 `0x11/0x29`；KMS 下写入走 VM command
+  engine（`0034`，保存/恢复 `DSI_INTEN`），不再为每条命令停/启视频流。
+  `0x0A` 回读 `0x9F` 是 vendor ESD normal 值，`0x52` 随 brightness 变化。
+- 真机验证：整屏白色 framebuffer、控制台日志、Orbital Dashboard 都能
+  完整显示；`systemctl --failed` 为空，触摸/Wi-Fi/电池正常。
+
+**回退路径**：`scripts/dtb/build-backlight.sh` 仍生成 LK handover +
+`simpledrm` 的 DTB；该模式下 panel 不重配 DSI，只走 VM command engine。
+两条 DTB 共用同一内核。
+
+**尚未完成**：DRM DPMS（fbdev 客户端无 master，Orbital 日志会报
+`no master fd`）；90/120 Hz 暂缓（无 GPU，纯 CPU 渲染收益小；DDIC 的
+高刷 trim 需要冷断电复位，见 `kernel/patches/wip/README.md`）。
+PPS 通过 mainline `drm_dsc_pps_payload_pack()` 生成，与 vendor 89 字节
+逐字节一致，但标准 helper 会发完整 128 字节 PPS（其余为 0），DDIC 已实测接受。
 
 ### 3.3 RTC
 
@@ -72,8 +100,8 @@ cpufreq、温度传感器都工作；Orbital 用 simpledrm + Qt 软件渲染也�
 
 | 功能 | 状态 | 原因 / 结论 |
 | --- | --- | --- |
-| KMS/DRM 面板 | ⛔ | 背光已通过 LK handover 工作，但完整 KMS 仍不可用：LK 保持 DSC，mainline `mtk_dsi` 没有 DSC；重配 DSI/PHY 会整机硬挂。当前保留 `simpledrm` |
-| 90/120 Hz | ⛔ | 面板支持 60/90/120（vendor mode 表）；当前 LK DSI 是 60 Hz（VFP 2452）。切 90/120 需要 KMS/FFC 和更高链路（或 DSC） |
+| KMS/DRM 面板 | ✅ | Route 2 DSC 已工作：OVL0→DSC0→DSI0，60 Hz，DSC 1.1/8bpp/2 slices，`mediatekdrmfb`；整屏白/控制台/Orbital 已真机拍照验证。DPMS 未完成 |
+| 90/120 Hz | ⏸ 暂缓 | DSC 链路、encoder、PPS 已就绪；无 GPU（纯 CPU 渲染）收益很小；DDIC 需要 FFC 命令表（`0x60`/`0xF2`/`0xB2`/`0xB3`），且高刷 trim 状态必须冷断电才能清掉 |
 | GPU (PowerVR BXM-8-256) | ⛔ | BVNC `35.3.408.101`；上游 `drm/imagination` 需要未公开的 `powervr/rogue_35.3.408.101_v1.fw`；OTA 里的 `rgx.fw` 是闭源 DDK 25.1 格式，FWIF ABI 不兼容。公开 vendor DDK KM 移植是数周–数月工程，已暂停 |
 | 蓝牙 | ❌ | `btif_drv` 已有，缺 HCI（`stpbt`/`hci_mtk`）+ BT 固件 |
 | 音频（扬声器/听筒/耳机/麦克风） | ❌ | 缺 ASoC machine/codec、MT6369 accdet |
@@ -90,17 +118,19 @@ cpufreq、温度传感器都工作；Orbital 用 simpledrm + Qt 软件渲染也�
 
 ### 5.1 内核
 
-- `kernel/patches/0001`–`0025` 是当前工作系列，`scripts/prepare_kernel_tree.sh`
-  会按文件名顺序全部应用；已在干净的 base 树上验证 25 个补丁可依次应用。
+- `kernel/patches/0001`–`0039` 是当前工作系列，`scripts/prepare_kernel_tree.sh`
+  会按文件名顺序全部应用（glob 顺序即应用顺序）。
+  `0026`–`0039` 是 KMS（mmsys/mutex/OVL0/RDMA0/DSC/DSI cold-init、
+  panel 全初始化时序、DCS debugfs、DSC encoder/PPS）。
 - `kernel/configs/mt6855_beryl_defconfig` 已从 base 重置，只打开验证过的
   符号：`ARM_MEDIATEK_CPUFREQ_HW`、`KEYBOARD_MTK_KPD`、`PINCTRL_MT6855`、
   `GPIO_SHARED_PROXY`、`MTK_LVTS_THERMAL_DEBUGFS`、
   `TOUCHSCREEN_FOCALTECH_FT3519`、`TYPEC_TCPCI`、`TYPEC_TCPCI_MT6375`、
   `USB_MUSB_DUAL_ROLE`（`USB_MUSB_GADGET` 关闭）、内置电池
-  `BATTERY_MT6375_BERYL`，以及背光所需的
-  `DRM_MEDIATEK`/`MTK_MMSYS`/`DRM_PANEL`/`DRM_MIPI_DSI`/`PHY_MTK_MIPI_DSI`/
-  `DRM_PANEL_O17_38_0C_0A`/`BACKLIGHT_CLASS_DEVICE`（全部 `=y`）。
-  完整 KMS/DSC 的 WIP 选项仍不默认打开。
+  `BATTERY_MT6375_BERYL`、KMS 所需
+  `DRM_MEDIATEK`/`MTK_MMSYS`/`MTK_CMDQ` 关闭/`DRM_PANEL`/`DRM_MIPI_DSI`/
+  `PHY_MTK_MIPI_DSI`/`DRM_PANEL_O17_38_0C_0A`/`BACKLIGHT_CLASS_DEVICE`
+  （全部 `=y`，CMA 64 MB；DSC helper 由 panel Kconfig `select` 打开）。
 - 注意：`build_kernel.sh` 只生成 `boot_a` 用的 kernel Image；**运行时 DTB
   不在 boot image 里**，由 `scripts/dtb/build-flashables.sh`（普通）或
   `scripts/dtb/build-backlight.sh`（dsi0 时钟桩 + 背光 dtbo）生成的
@@ -128,8 +158,10 @@ cpufreq、温度传感器都工作；Orbital 用 simpledrm + Qt 软件渲染也�
 ### 5.3 运行时 DTB
 
 `kernel/dts/fragments/` 是已验证的功能片段（pinctrl、cpufreq、keys、
-thermal、scpsys、usb-otg、touch）。KMS/显示片段已移到
-`kernel/dts/fragments-wip/`，不参与当前可用镜像。
+thermal、scpsys、usb-otg、touch，以及回退用的 `backlight-panel`）。
+`kernel/dts/fragments-wip/` 这个目录名是历史遗留，但其中的
+`kms/dts.fragment` + `panel-full-init.dts.fragment` 正是**当前 KMS route 2
+DSC** 使用的片段，由 `scripts/dtb/build-kms.sh` 消费。
 
 `scripts/dtb/build-flashables.sh` 以仓库里的
 `kernel/dts/stock_mt6855_beryl_simplefb.dts` 为 base，并把片段分别合入：
@@ -150,34 +182,55 @@ prebuilt/vendor_boot-mainline.img # 原厂 vendor_boot（recovery 用）
 
 ### 5.4 WIP（不参与默认构建）
 
-`kernel/patches/wip/` 和 `kernel/dts/fragments-wip/` 保留了 KMS/DSI/panel、
-DSC、背光 handover 和 Goodix 的实验补丁。它们**不会被
-`prepare_kernel_tree.sh` 应用**，也不要和上面的工作系列一起编译：
+`kernel/patches/wip/` 只保留未并入的/已放弃的实验补丁，**不会被
+`prepare_kernel_tree.sh` 应用**，也不要和工作系列一起编译：
 
-- `001-phy-mipi-dsi-add-mt6855.patch`
-- `002-drm-panel-add-o17-38-0c-0a.patch`
-- `0001`–`0006` mediatek-drm/mmsys/ovl/rdma/dsi 系列
-- `001-touchscreen-add-goodix-gt9896s.patch`（实际硬件是 FocalTech，已放弃）
-- `002-spi-mt65xx-mt6983-clock-fallback.patch`
+- `0003-soc-mediatek-mmsys-mt6855-enable-disp-gates.patch` — 强制开 gate，
+  会把 LK 的 live 画面打成绿色条纹，仅历史参考；
+- `001-touchscreen-add-goodix-gt9896s.patch` — 实际硬件是 FocalTech，已放弃；
+- `002-spi-mt65xx-mt6983-clock-fallback.patch` — SPI7/红外备用，暂未纳入；
+- `0044-drm-panel-o17-refresh-modes.patch` — 90/120 Hz FFC 参考；默认不要
+  应用：DDIC 会保留高刷 trim，恢复必须冷断电（拔 USB、长按关机、再开机）。
 
 ## 6. 构建 / 刷机 / 验证
 
 ### 6.1 构建
 
 ```sh
-scripts/prepare_kernel_tree.sh   # 一次性：base + 0001–0025 + DTS
+scripts/prepare_kernel_tree.sh   # 一次性：base + 0001–0039 + DTS
 scripts/build_kernel.sh          # Image -> prebuilt/boot-mainline.img
 scripts/build_initramfs.sh       # -> prebuilt/init_boot-linux.img
 scripts/build_wifi_modules.sh
 scripts/build_rtc_module.sh
 scripts/build_mt6363_keys.sh
 scripts/build_mt6369_vtp.sh
+DTBO_IMAGE=$PWD/prebuilt/stock-dtbo_a.img scripts/dtb/build-kms.sh
+                                 # KMS DSC DTB -> scripts/dtb/out/kms/
 rootfs/debian13/build_debian.sh  # -> prebuilt/userdata-debian.img
+```
+
+补丁系列单独编译检查（可选，较慢；`BUILD=0` 只检查能否依次应用）：
+
+```sh
+scripts/check_patch_series.sh
+BUILD=0 scripts/check_patch_series.sh
 ```
 
 ### 6.2 运行时 DTB
 
-当前显示/背光组合（dsi0 时钟桩 + `backlight-panel`）：
+当前显示的 **KMS route 2 DSC** 组合（mmsys 删属性 + fixed-clock 桩 +
+`panel-full-init`）：
+
+```sh
+DTBO_IMAGE=$PWD/prebuilt/stock-dtbo_a.img \
+  scripts/dtb/build-kms.sh
+```
+
+输出在 `scripts/dtb/out/kms/`，不会覆盖 `scripts/dtb/out/` 下的回退镜像。
+KMS DTB 必须和 `prebuilt/boot-mainline.img`（含 0026–0039）一起刷。
+
+回退的 LK handover + `simpledrm` + 背光组合（dsi0 时钟桩 +
+`backlight-panel`）：
 
 ```sh
 DTBO_IMAGE=$PWD/prebuilt/stock-dtbo_a.img \

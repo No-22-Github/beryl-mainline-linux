@@ -105,7 +105,7 @@ Measured on hardware: `4360 mV / ~30 mA / 23 °C`, `CHG_EN` toggling dropped
 Edit the source inside the patch series (not the Docker volume), then:
 
 ```bash
-scripts/prepare_kernel_tree.sh   # re-applies 0001–0025 as local commits
+scripts/prepare_kernel_tree.sh   # re-applies 0001–0039 as local commits
 scripts/build_kernel.sh          # -> prebuilt/boot-mainline.img
 fastboot flash boot_a prebuilt/boot-mainline.img
 ```

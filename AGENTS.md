@@ -7,7 +7,8 @@ Guidance for coding agents working in this repository.
 Mainline Linux (`7.4.0-rc6`) + Debian 13 (Trixie) ARM64 running natively on a
 Xiaomi Redmi Note 14 5G (`beryl`, MediaTek MT6855, MT6631 Wi-Fi), with no
 Android userspace. The goal is a postmarketOS-like port: systemd + Docker +
-NetworkManager, touch/keyboard and cpufreq today; KMS, audio and cellular later.
+NetworkManager, touch/keyboard, cpufreq and KMS display today; audio and
+cellular later.
 See `docs/STATUS.md` for the verified working/blocked matrix.
 
 Three things are non-obvious:
@@ -37,9 +38,11 @@ Three things are non-obvious:
   fallback until the replacement drivers in `docs/TECH_DEBT.md` §8 exist.
   Without `fw_devlink=permissive` every clock consumer waits for the 10 s
   deferred-probe timeout, which alone delayed boot and WMT by ~10 s.
-- Backlight/screen off use the LK DSI handover (`xiaomi,lk-handover` + VM
-  command engine); never force the DISP/DSI gates or re-enable `dispsys_config`
-  in that configuration.
+- The **handover** DTB (`build-backlight.sh`) keeps `simpledrm` and must not
+  re-enable `dispsys_config` or force the DISP/DSI gates.  The **KMS route 2 DSC**
+  DTB (`build-kms.sh`) is the opposite: `dispsys_config` must stay enabled
+  and mediatek-drm does its own cold DSI/panel init.  Do not mix the two
+  fragment sets.
 - The initramfs normal path must not keep `/dev/watchdog` open; systemd needs it.
 - Commit only when the user asks. Use `subsystem: short summary` messages
   (existing history is English, e.g. `systemd: ...`, `battery: ...`).
@@ -50,7 +53,7 @@ Run from the repository root, in this order:
 
 ```sh
 scripts/prepare_kernel_tree.sh   # once per volume: base + patches + DTS
-scripts/build_kernel.sh          # Image/DTB -> prebuilt/boot-mainline.img
+scripts/build_kernel.sh          # Image -> prebuilt/boot-mainline.img
 scripts/build_initramfs.sh       # -> prebuilt/init_boot-linux.img
 scripts/build_wifi_modules.sh    # CONNAC/WMT -> prebuilt/modules
 scripts/build_rtc_module.sh      # mt6685_rtc.ko
@@ -58,7 +61,13 @@ scripts/build_mt6363_keys.sh     # mt6363_keys.ko
 scripts/build_mt6369_vtp.sh      # mt6369_vtp.ko
 scripts/fetch_docker_cli.sh      # once: prebuilt/docker-cli/docker
 rootfs/debian13/build_debian.sh  # -> prebuilt/userdata-debian.img
+scripts/check_patch_series.sh    # optional: apply + build every patch alone
 ```
+
+`check_patch_series.sh` resets the kernel volume to the base commit and
+verifies that each patch applies (and, by default, compiles) on its own; it
+restores the prepared tree afterwards. Use `BUILD=0` for a fast apply-only
+check.
 
 The MT6375 battery/charger is built into the kernel (`kernel/patches/0025`,
 `CONFIG_BATTERY_MT6375_BERYL=y`); there is no battery module to build.
@@ -70,7 +79,12 @@ image, see `scripts/dtb/README.md`):
 DTBO_IMAGE=$PWD/prebuilt/stock-dtbo_a.img scripts/dtb/build-flashables.sh
 ```
 
-For the current display/backlight setup (dsi0 clock stubs + DCS panel
+For the current **KMS route 2 DSC** display setup (mmsys deletions + fixed-clock
+stubs + full panel init) use `scripts/dtb/build-kms.sh`; it writes to
+`scripts/dtb/out/kms/` and is the pair to flash with the current
+`prebuilt/boot-mainline.img`.
+
+For the fallback LK-handover/backlight setup (dsi0 clock stubs + DCS panel
 fragment) use `scripts/dtb/build-backlight.sh` instead; it builds the
 vendor_boot base with `fragments-base/backlight` and the dtbo with
 `fragments/backlight-panel`.
@@ -115,8 +129,9 @@ ping -c1 223.5.5.5
 
 ## Repository map
 
-- `kernel/patches/` — working series `0001`–`0025`; `wip/` is KMS/DSC/
-  Goodix work that is **not** applied.
+- `kernel/patches/` — working series `0001`–`0039`; `wip/` holds abandoned or
+  dangerous experiments (forced DISP gates, wrong Goodix panel, SPI clock
+  fallback, 90/120 FFC reference) that are **not** applied.
 - `kernel/configs/` — defconfig; `kernel/dts/` — stock simplefb DTS, live DT
   reference, `fragments/` (working), `fragments-base/` (source-merged into the
   vendor_boot base) and `fragments-wip/`.
@@ -127,9 +142,9 @@ ping -c1 223.5.5.5
 - `rootfs/debian13/` — rootfs Dockerfile, build script, systemd units/NM config.
 - `scripts/` — build/deploy helpers (all idempotent); `scripts/dtb/` builds
   `vendor_boot_a`/`dtbo_a` from the stock images + fragments.
-- `docs/` — `STATUS.md` (verified matrix), `TECH_DEBT.md` (read first),
-  `ROADMAP.md`, `SYSTEMD_DOCKER.md`, `PORTING_NOTES.md`,
-  `WIFI_L1_PROGRESS.md`.
+- `docs/` — `HANDOFF.md` (current KMS/DSC state; read first when resuming),
+  `STATUS.md` (verified matrix), `TECH_DEBT.md`, `ROADMAP.md`,
+  `SYSTEMD_DOCKER.md`, `PORTING_NOTES.md`, `WIFI_L1_PROGRESS.md`.
 - `prebuilt/` — gitignored local artifacts and firmware.
 
 ## Debugging notes
@@ -146,12 +161,21 @@ ping -c1 223.5.5.5
   no service/rebind is needed. It uses `/dev/input/event2`.
 - Keys: VOL-DOWN is `mtk-kpd`; VOL-UP/POWER are polled by `mt6363_keys`.
   Use `evtest` and do not confuse a POWER shutdown with a crash.
+- Display (KMS route 2 DSC): `cat /sys/class/drm/card0-DSI-1/status` (connected),
+  `enabled`, `modes`; `/proc/fb` should list `mediatekdrmfb` as `fb0`;
+  `dmesg | grep mediatek-drm` should show the three components bound.
+  `/sys/kernel/debug/o17-panel/dcs_read` reads the DDIC's power mode,
+  pixel format and brightness back over DCS (debug only; briefly stops the
+  video stream).
+- Display fallback: flash the `build-backlight.sh` pair; the same kernel
+  keeps `simpledrm` + `xiaomi,lk-handover` working.
 - Screen off: write `1` to `/sys/class/backlight/o17-38-0c-0a/bl_power`
   (DCS `0x28/0x10`); wake with `0` (`0x11/0x29`).  `beryl-screen off` is the
   software-blackout fallback.
 - Backlight: `/sys/class/backlight/o17-38-0c-0a` (`brightness` 0..4095 with a
   floor of 16, `bl_power` 0 = on / non-zero = DCS off).  DRM DPMS is not
-  available with `simpledrm`.
+  available to fbdev clients such as Orbital (no DRM master); screen off goes
+  through `bl_power`.
 - If systemd thinks it runs in a container (console-getty fights tty1,
   zram-generator skips), check that `/.dockerenv` was removed from the image.
 - If USB SSH dies after a rootfs change, check `beryl-usb-gadget.service`,

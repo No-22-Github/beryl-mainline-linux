@@ -87,8 +87,8 @@
     `wmt_drv`，也不要删 `softdep`。
 12. **不要**为了背光强制开 DISP/DSI gate；已实测会破坏 LK 的 live 画面。
     背光走 VM command/DSI_START，不需要开 gate。
-13. 显示仍是 `simpledrm`；背光/关屏用
-    `/sys/class/backlight/o17-38-0c-0a` 的 `brightness`/`bl_power`，
+13. 显示主路径是 KMS route 2（DSC，60 Hz）；`simpledrm` 仍注册为 fb1 回退。
+    背光/关屏用 `/sys/class/backlight/o17-38-0c-0a` 的 `brightness`/`bl_power`，
     `beryl-screen` 软件黑屏是兜底。
 14. 背光依赖 LK 的 DSI video stream 和 `fragments-base/backlight` 的 dsi0
     时钟桩；不要在 KMS 配置里给 dsi0 加 `xiaomi,lk-handover`，也不要重新
@@ -103,12 +103,16 @@
 | 🟡 `softdep ... pre: wmt_drv` | `mt6363_keys`/`mt6369_vtp`/`mt6685_rtc` | PMIF 由 WMT 初始化 | 加载顺序脆弱 | SPMI controller 后去掉 |
 | 🟢 触摸坐标不校准 | 驱动 `focaltech-ft3519.c` + `fragments/touch` | 原先 `focaltech,x-max = <1057>` 把有效宽度拉伸到 1080；实测自然坐标更准，已删除校准和 DT 属性 | 边缘可能有 1–2% 的控制器/面板几何差异 | 保持自然坐标；若换屏再按 panel geometry 校准 |
 | 🟡 Shared GPIO proxy | defconfig `CONFIG_GPIO_SHARED_PROXY=y` | vendor `focaltech,reset-gpio` 和标准 `reset-gpios` 同时占用 GPIO3/22；panel `led-en-gpios` 也参与 | 双占用被 proxy 掩盖；行为依赖 vendor 属性 | 干净 DT，单一 owner；修 panel/touch pinctrl |
-| 🟡 背光走 LK DSI handover | `kernel/patches/0022–0024` + `fragments-base/backlight` + `fragments/backlight-panel` | 没有 KMS/DSC；复用 LK 的 video stream 和 DSI VM command engine 发 DCS `0x51/0x53`、`0x28/0x10/0x11/0x29` | VM engine/0x10 sleep 时序未文档化；亮度无读回；DPMS 不可用；依赖 LK 的 DSI 初始化 | KMS/DSC 后换成标准 panel/backlight/DPMS |
-| 🟢 MT6375 电池驱动进内核 | `kernel/patches/0025` → `drivers/power/supply/mt6375_beryl.c`，`CONFIG_BATTERY_MT6375_BERYL=y` | 原先 out-of-tree 模块要单独构建/安装；现在启动早期就有 `/sys/class/power_supply/battery`，rootfs 不再依赖 `mt6375_beryl.ko` | 仍按 `11b20000` 字符串找 i2c adapter（vendor DT 有 fw_devlink 环） | MT6375 MFD/charger 上游化后改成标准 i2c client；硬件/寄存器见 `docs/MT6375_BATTERY.md` |
+| 🟡 背光走 LK DSI handover | `kernel/patches/0022–0024` + `fragments-base/backlight` + `fragments/backlight-panel` | 没有 DSC；复用 LK 的 video stream 和 DSI VM command engine 发 DCS `0x51/0x53`、`0x28/0x10/0x11/0x29` | VM engine/0x10 sleep 时序未文档化；DPMS 不可用；依赖 LK 的 DSI 初始化 | KMS route 2 DSC 已可用（60 Hz）；DPMS 后再换成标准 panel/backlight |
+| 🟡 KMS DSC 的 fixed-clock / 无 IOMMU / 无 CMDQ | `kernel/patches/0026–0039` + `scripts/dtb/build-kms.sh` | 没有 clk/scpsys/IOMMU/CMDQ 驱动；用 435 MHz fixed-clock 桩、删除 `iommus`/`power-domains`/`mboxes`，DMA 地址按物理地址走 | 时钟频率不是实际 DVFS；M4U 若仍在翻译会花屏/黑屏；没有 CMDQ 只能 CPU 写寄存器 | `clk-mt6855`、scpsys、MT6855 IOMMU、GCE 驱动就绪后逐项替换 |
+| 🟡 DSI cold-init + PLL 原子上下文延迟 | `kernel/patches/0031`（stop/reset/cmd mode + 有界 IRQ）、`0022`（`mt6855_mipi_tx_delay()`） | fbcon takeover 在 preempt-disabled 上下文里触发第一次 modeset，`usleep_range` 会报 `scheduling while atomic` | 只有 MT6855 PLL 路径用 busy-wait；正常 process 上下文仍 sleep | 等 fbcon/DRM 初始化顺序或 `prepare_prev_first` 路径稳定后去掉 |
+| 🟢 DCS 回读 debugfs | `kernel/patches/0033` → `/sys/kernel/debug/o17-panel/dcs_read` | 软件抓屏只能证明 fb 内容，不能证明 DDIC 收到；回读 `0x0A/0x0B/0x0C/0x52/0x54` 可验证链路 | 回读会短暂停 stream 切 cmd mode，可能闪一下 | 保留为 debug 工具，量产后可移除 |
+| 🟡 KMS 下 DCS 写走 VM command engine | `kernel/patches/0034` → `mtk_dsi_host_transfer()`：`dsi->enabled` 时写命令走 `mtk_dsi_vm_cmd_write()`，保存/恢复 `DSI_INTEN` | 普通 cmd 路径会 `stop`/`switch_to_cmd_mode`/重启视频流，亮度滑条每写一次都闪；VM 引擎在 VFP 注入命令 | VM 引擎只支持写；读仍走 cmd 路径（debugfs 会短暂停流）；`INTEN` 必须恢复，否则后续 IRQ 等待超时 | 等 mainline DSI 提供标准 video-mode 命令接口后替换 |
+| 🟡 DSC encoder 由 panel 的 `drm_dsc_config` 驱动 | `kernel/patches/0037`（`mtk_dsi` 发布 `dsi->dsc`，推导 PS_WC/PS_SEL/SIZE_CON）、`0038`（panel 用 `drm_dsc_config` + `drm_dsc_pps_payload_pack()`）、`0039`（`mtk_crtc`/`mtk_ddp_comp` 把配置传给 encoder，`mtk_disp_dsc_mt6855.c` 只做寄存器打包） | 面板只接受 DSC 压缩流；mainline 的 DSC 组件只有 MT8195 旁路桩，不能直接复用 | encoder 里仍有 MT6855 固定值（`dsc_cfg=34`、DSC 版本→shadow group、init delay height），但没有面板参数表；90/120 暂缓（无 GPU） | 等 mainline 提供标准 DDP DSC 状态/接口后，换成通用 plumbing |
+| 🔴 不要强制开 DISP/DSI gate | `kernel/patches/wip/0003-...-enable-disp-gates.patch`（仅参考，不应用） | 曾为背光尝试直接开 gate | 会把 LK 的 live DSI 画面打成绿色条纹，甚至硬挂；KMS/DSC 不需要手动开 gate | 保持 DTS/驱动正常上电；不要用于生产 |
 | 🟢 软件关屏兜底 | `rootfs/debian13/usr/local/sbin/beryl-screen` | 背光可用后首选 `bl_power`；软件黑屏仍保留 | 不是面板断电 | 保持 |
 | 🟡 USB role 启动报 `none` | `0017/0018` + `fragments/usb-otg` | MUSB glue 只设 PHY，没有真正设 role switch；Android 语义与 mainline 不同 | host 需手动切；role 状态不可信 | TCPC/OTG 完整驱动 + 标准 role switch |
 | 🔴 运行时 DTB 由重建 dtbo/vendor_boot 提供 | `scripts/dtb/build-backlight.sh` / `build-flashables.sh` | stock dtbo 是 MTK 签名表；重建后 unsigned，依赖 LK-patched unlock；背光还需要 dsi0 时钟桩 | dtbo/时钟桩错会 bootloop 或无背光；必须保留 stock 备份 | 干净 DTS + 标准 boot flow |
-| 🔴 不要强制开 DISP/DSI gate | `kernel/patches/wip/0003-...-enable-disp-gates.patch` | 曾为背光尝试直接开 gate | 会把 LK 的 live DSI 画面打成绿色条纹，甚至硬挂；背光走 VM command/DSI_START，不需要开 gate | 等 DSC/KMS；不要用于生产 |
 | 🟢 `=m` 模块已裁剪 | `kernel/configs/mt6855_beryl_defconfig` | curated savedefconfig 约 620 行；`DRM_MEDIATEK=y`，display 选项内置；只剩 `DRM_POWERVR=m` 和其选中的 DRM helper 模块（不构建） | 这些模块默认流水线不构建，需要时手动 `make modules` | 保持；WIP 驱动稳定后再决定 |
 
 ## 8. 退出条件（什么时候可以删掉这些 hack）
@@ -120,7 +124,8 @@
 | SPMI controller + MT6685/6369 MFD | RTC 的 PMIF 直写与 `softdep`、`mt6369_vtp`、WMT 的部分 SPMI 直写 |
 | MT6363 MFD + key IRQ | `mt6363_keys` 轮询与 `softdep` |
 | 干净 DTS + vendor_boot 构建 | 原厂 DTB、framebuffer `nomap` 硬编码（改 DRM）、shared GPIO proxy |
-| `mediatek-drm` + panel + DSC | `simpledrm` 依赖、`nomap` 保留区、背光 LK handover/dsi0 时钟桩、软件关屏 |
+| `mediatek-drm` + panel + DSC（route 2，60 Hz） | `simpledrm`/`fbcon` 回退、`nomap` 保留区（回退仍需要）、fixed-clock 桩（等 clk 驱动） |
+| `mediatek-drm` + DSC + DPMS（90/120 暂缓：无 GPU，收益很小） | 背光 LK handover/dsi0 时钟桩、DCS 回读 debugfs、软件关屏 |
 | TCPC/OTG 驱动 | T-PHY 魔数序列、MUSB role 兜底（改为标准 OTG） |
 | syscon-reboot-mode 驱动 | `/dev/mem` 写 TOPRGU |
 | 上游化 WiFi/BT 驱动 | `mtk_wifi_shim`、vendor Kbuild 参数、改名部署 |

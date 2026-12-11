@@ -16,7 +16,7 @@
 | cpufreq | ✅ | 两簇：A55 500 MHz–2.0 GHz，A78 500 MHz–2.2 GHz；LUT 按板级上限裁剪 |
 | 电源域 / 温度 | ✅ | scpsys 注册 DISP/MM_INFRA/MFG1/MFG2；LVTS 22 个 thermal zone |
 | 触摸 / 按键 | ✅ | FocalTech FT3519T（I2C0）；VOL-DOWN + PMIC VOL-UP/POWER |
-| 显示（控制台） | ✅ | `simpledrm` + `fbcon`，1080×2400；DCS 背光可用；无 KMS |
+| 显示（KMS） | ✅ | `mediatek-drm` OVL0→DSC0→DSI0，`mediatekdrmfb`，1080×2400@60；`simpledrm` 回退；DCS 背光可用 |
 | UFS / 存储 | ✅ | 108 GB ext4，在线扩容 |
 | USB CDC-ECM | ✅ | systemd 单元创建 gadget，NM 管理 `usb0` |
 | Wi-Fi STA | ✅ | MT6631，NetworkManager + wpa_supplicant(nl80211)，2.4/5 GHz |
@@ -27,17 +27,17 @@
 
 ## 关于“亮屏和 2D”
 
-屏幕已经点亮（simpledrm/fbcon），触摸也已工作；fbdev 软件绘制就是 2D。
-硬件背光已经通过 **LK DSI handover + DSI VM command engine** 打通（DCS
-`0x51/0x53` 亮度、`0x28/0x10` 关屏、`0x11/0x29` 唤醒），Orbital 的亮度滑条
-可用。要跑 Wayland/Phosh 还缺 **KMS/DRM（mediatek-drm + DSI + panel + DSC）**。
+屏幕已经通过 **KMS route 2（DSC）** 点亮：`mediatek-drm` 驱动
+OVL0→DSC0→DSI0，DSC 1.1 / 8 bpp / 2×540×40 slice，`mediatekdrmfb` 接管
+fbcon，1080×2400@60；Orbital 跑在 KMS fbdev 上，触摸也已工作。整屏白、
+控制台日志和 Orbital Dashboard 都已用摄像头在真机上确认。
 
-KMS 仍卡在同一个根因：面板是 Samsung S6E8FC3X01，LK 初始化 DSI 时保持
-**DSC** 开启且从不关闭；主线 `mtk_dsi` 没有 DSC 支持。完整 modeset 会在
-LK 的 live stream 上重配 DSI PHY/panel，导致整机硬挂（USB/Wi-Fi 全断）。
-因此当前保留 `simpledrm` 和 LK 的 60 Hz 视频流；90/120 Hz、DPMS 和真正的
-KMS 页面翻转都要等 DSC/KMS。详见 `docs/STATUS.md` §4 和
-`kernel/patches/wip/README.md`。
+背光/关屏仍走 panel 的 DCS `0x51/0x53`、`0x28/0x10`、`0x11/0x29`，
+LK handover + `simpledrm` 保留为回退。90/120 Hz 暂缓：GPU 没有驱动，桌面是
+纯 CPU 渲染，提高到 90/120 的收益很小；而且 DDIC 需要 FFC 命令表
+（`0x60`/`0xF2`/`0xB2`/`0xB3`），试验后必须冷断电才能清掉高刷新 trim
+状态。DPMS 仍受 fbdev 无 DRM master 限制。详见 `docs/STATUS.md` §3.2/§4
+和 `kernel/patches/wip/README.md`。
 
 GPU（PowerVR BXM-8-256，`drm/imagination`）是体验优化，不是亮屏前提。GPU 当前
 卡在未发布的 `rogue_35.3.408.101_v1.fw`；2026-12 Mesa 已合入 device info，备选是
@@ -87,11 +87,11 @@ UFS/DRAM/PMIC/CONNSYS 的 gate 关错会死机；WiFi 初始化会直接写 SPMI
 
 | 硬件 / 功能 | 状态 | 还需要什么 | 难度 | 优先级 |
 | --- | --- | --- | --- | --- |
-| 控制台（simpledrm + fbcon） | ✅ | 无 KMS；当前 60 Hz | — | — |
-| 背光 / 亮度 | ✅ | DCS `0x51/0x53` 经 LK DSI handover；`/sys/class/backlight/o17-38-0c-0a`；`bl_power` 真关屏 | — | — |
-| KMS/DRM（mmsys/mutex/ovl/rdma） | ❌ | 已有 WIP 移植（`kernel/patches/wip`），完整 modeset 会硬挂 | 高 | **P1** |
-| DSI PHY + panel / DSC | ❌ | **阻塞**：LK 保持 DSC，主线 `mtk_dsi` 无 DSC；在 live stream 上重配 PHY/panel 会挂 | 高 | **P1** |
-| 90/120 Hz | ❌ | 面板支持 60/90/120；当前 60 Hz；等 KMS/FFC + 更高链路/DSC | 高 | P1 |
+| 控制台（KMS + fbcon） | ✅ | `mediatekdrmfb`，1080×2400@60；`simpledrm` 回退 | — | — |
+| 背光 / 亮度 | ✅ | DCS `0x51/0x53`；`/sys/class/backlight/o17-38-0c-0a`；`bl_power` 真关屏 | — | — |
+| KMS/DRM（mmsys/mutex/ovl/dsc/dsi） | ✅ | Route 2 DSC 60 Hz（OVL0→DSC0→DSI0，fixed-clock、无 IOMMU/CMDQ）；DPMS 未完成 | 高 | **P1** |
+| DSI PHY + panel / DSC | ✅ | full reset + DSC init + encoder + 标准 PPS（`drm_dsc_config`/`dsi->dsc`）已工作 | 高 | **P1** |
+| 90/120 Hz | ⏸ 暂缓 | DSC 链路/encoder 已就绪；无 GPU、纯 CPU 渲染收益小；DDIC 高刷 trim 需要冷断电复位 | 高 | P2 |
 | 触摸屏 | ✅ | FocalTech FT3519T，I2C0 `0x38`，MT-B 10 槽，原生坐标（无软件校准） | — | — |
 | 电源 / 音量键 | ✅ | AP `mtk-kpd`（VOL-DOWN）+ PMIC `mt6363_keys`（VOL-UP/POWER） | — | — |
 | 振动马达 | ❌ | `regulator-vibrator`（DTS 有节点） | 低 | P2 |
@@ -165,13 +165,14 @@ UFS/DRAM/PMIC/CONNSYS 的 gate 关错会死机；WiFi 初始化会直接写 SPMI
 ## 优先级
 
 **P0（现在）**：日常稳定性、Wi-Fi AP 的限制文档化/实测、RTC 关机保存实测。
-**P1（能用）**：`clk-mt6855` + 完整 scpsys → KMS/DSI/panel/DSC（背光已完成）→ USB OTG → 蓝牙 HCI。
-**P2（体验）**：音频、传感器、GNSS、红外、GPU、NFC/FM、SD、dm-crypt。
+**P1（能用）**：DPMS → `clk-mt6855` + 完整 scpsys → USB OTG → 蓝牙 HCI。
+**P2（体验）**：音频、传感器、GNSS、红外、GPU、90/120 Hz（无 GPU 收益小，暂缓）、NFC/FM、SD、dm-crypt。
 **P3（长期）**：Modem/通话、指纹、摄像头、suspend、OTA、pmOS 集成、上游化。
 
-> 触摸、按键、cpufreq、温度、背光已经完成；KMS/90/120 仍卡在 DSC/DSI，不是
-> 单独的 PWM/LED 驱动问题。红外可以继续走“LK 已开时钟 + `spi-mt65xx` 最小
-> 支持”的路线；KMS/GPU/音频/摄像头/Modem 绕不开完整时钟/电源域/pinctrl。
+> 触摸、按键、cpufreq、温度、背光、KMS 60 Hz（DSC）已经完成；90/120 暂缓
+> （无 GPU），DPMS 受 fbdev 无 master 限制。红外可以继续走“LK 已开
+> 时钟 + `spi-mt65xx` 最小支持”的路线；GPU/音频/摄像头/Modem 绕不开完整
+> 时钟/电源域/pinctrl。
 
 ## 相关文档
 
