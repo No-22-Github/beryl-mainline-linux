@@ -20,6 +20,9 @@ REPO=$(cd "$(dirname "$0")/.." && pwd)
 KDIR_VOL=${KDIR_VOL:-mt6855-linux-src}
 IMAGE=${IMAGE:-mt6855-kbuild:bookworm}
 JOBS=${JOBS:-$(sysctl -n hw.ncpu 2>/dev/null || nproc)}
+BASE=$(head -n 1 "$REPO/kernel/UPSTREAM_BASE.txt" | tr -d '[:space:]')
+
+[ -n "$BASE" ] || { echo "cannot read base commit from kernel/UPSTREAM_BASE.txt" >&2; exit 1; }
 
 if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
     echo "== building $IMAGE =="
@@ -32,18 +35,22 @@ docker run --rm \
     -v "$REPO/kernel/configs/mt6855_beryl_defconfig":/config:ro \
     -v "$REPO/kernel/patches":/patches:ro \
     -e "JOBS=$JOBS" \
+    -e "BASE=$BASE" \
     "$IMAGE" bash -c '
 set -euo pipefail
 cd /src/linux
 
-# The tree must have been prepared by scripts/prepare_kernel_tree.sh.
-for p in /patches/*.patch; do
-    if ! git apply --reverse --check "$p" >/dev/null 2>&1; then
-        echo "ERROR: $(basename "$p") is not applied to /src/linux" >&2
-        echo "       run scripts/prepare_kernel_tree.sh first" >&2
-        exit 1
-    fi
-done
+# The tree must have been prepared by scripts/prepare_kernel_tree.sh.  The
+# marker records the exact patch series that was applied; reverse-applying
+# individual patches is not reliable because the series has files touched by
+# more than one patch (0007/0010, 0017/0018).
+SERIES_ID=$(cd /patches && sha256sum *.patch | sha256sum | cut -c1-64)
+MARKER=/src/.beryl-patch-series
+if [ ! -f "$MARKER" ] || [ "$(cat "$MARKER")" != "$SERIES_ID $BASE" ]; then
+    echo "ERROR: /src/linux does not match the current patch series" >&2
+    echo "       run scripts/prepare_kernel_tree.sh first" >&2
+    exit 1
+fi
 [ -f arch/arm64/boot/dts/mediatek/mt6855-xiaomi-beryl.dts ] || {
     echo "ERROR: beryl DTS missing; run scripts/prepare_kernel_tree.sh" >&2
     exit 1

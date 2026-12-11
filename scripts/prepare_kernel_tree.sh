@@ -10,11 +10,16 @@
 #
 # This script is idempotent. It refuses to touch an existing tree that is not
 # at the expected base commit (pass FORCE=1 only if you know what you are doing).
+# When the patch series changes (or the tree is clean), the tree is reset to the
+# base commit and the full series is applied from scratch; a marker in the
+# volume records which series is applied. Do not keep manual kernel changes in
+# this volume: put them in kernel/patches/ instead.
 #
 # Usage: scripts/prepare_kernel_tree.sh
 # Env:   KDIR_VOL=mt6855-linux-src   Docker volume
 #        KERNEL_URL=https://github.com/torvalds/linux.git
 #        FORCE=1                    re-checkout base even if HEAD differs
+#        RESET=1                    force reset + reapply the patch series
 set -euo pipefail
 
 REPO=$(cd "$(dirname "$0")/.." && pwd)
@@ -40,6 +45,7 @@ docker run --rm \
     -e "BASE=$BASE" \
     -e "KERNEL_URL=$KERNEL_URL" \
     -e "FORCE=${FORCE:-0}" \
+    -e "RESET=${RESET:-0}" \
     "$IMAGE" bash -c '
 set -euo pipefail
 cd /src
@@ -86,24 +92,21 @@ else
     fi
 fi
 
-apply_patch() {
-    local p=$1
-    if git apply --reverse --check "$p" 2>/dev/null; then
-        echo "   already applied: $(basename "$p")"
-    elif git apply --check "$p" 2>/dev/null; then
+SERIES_ID=$(cd /repo/kernel/patches && sha256sum *.patch | sha256sum | cut -c1-64)
+MARKER=/src/.beryl-patch-series
+if [ "${RESET:-0}" = "1" ] || [ ! -f "$MARKER" ] ||
+   [ "$(cat "$MARKER")" != "$SERIES_ID $BASE" ] || git diff --quiet; then
+    echo "== resetting tree to $BASE and applying patch series"
+    git reset --hard -q "$BASE"
+    git clean -fdq
+    for p in /repo/kernel/patches/*.patch; do
+        echo "   applying $(basename "$p")"
         git apply "$p"
-        echo "   applied: $(basename "$p")"
-    else
-        echo "ERROR: cannot apply $(basename "$p")" >&2
-        echo "       The tree may have conflicting local changes." >&2
-        exit 1
-    fi
-}
-
-echo "== applying kernel patches"
-for p in /repo/kernel/patches/*.patch; do
-    apply_patch "$p"
-done
+    done
+    printf "%s %s\n" "$SERIES_ID" "$BASE" > "$MARKER"
+else
+    echo "== patch series already applied (marker match)"
+fi
 
 echo "== installing beryl DTS"
 install -m644 /repo/kernel/dts/mt6855.dtsi \

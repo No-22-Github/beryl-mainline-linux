@@ -55,3 +55,293 @@
  	if (IS_ERR(scpsys->base)) {
  		dev_err(dev, "no regmap available\n");
  		return PTR_ERR(scpsys->base);
+--- /dev/null
++++ b/drivers/pmdomain/mediatek/mt6855-pm-domains.h
+@@ -0,0 +1,248 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Copyright (c) 2021 MediaTek Inc.
++ *
++ * MT6855 SCPSYS power domain data for drivers/pmdomain/mediatek/mtk-pm-domains.c
++ *
++ * Ported from the vendor driver
++ *   beryl-u-oss/drivers/soc/mediatek/mtk-scpsys-mt6855.c
++ *   (scp_domain_data_mt6855[], scp_subdomain_mt6855[], mt6855_data)
++ *
++ * Only the domains required by the mainline display/GPU bring-up are exposed:
++ * DISP (12), MM_INFRA (13), MFG1 (16) and MFG2 (17).  Everything else is
++ * intentionally left out (see the comment above scpsys_domain_data_mt6855):
++ * gating MD/CONN/UFS/AUDIO/CSI_RX/CAM/ISP/VDE/VEN/MM_PROC on this SoC either
++ * kills boot-critical hardware (UFS, CONN/CONNSYS, PMIC paths) or belongs to
++ * drivers that do not exist in mainline yet, and a wrongly gated AXI
++ * protection bit hangs the NoC with no way to recover except a reboot.
++ *
++ * Register/bit values are verbatim from the vendor table; only the data model
++ * was adapted:
++ *
++ *   vendor                          mainline
++ *   ---------------------------------------------------------------------
++ *   scp_soc_data.regs.pwr_sta(_2nd) per-domain pwr_sta_offs/pwr_sta2nd_offs
++ *   MTK_SCPD_IS_PWR_CON_ON          pwr_sta_offs = pwr_sta2nd_offs = ctl_offs
++ *                                   (ACK bits read from the PWR_CON itself)
++ *   MTK_SCPD_BYPASS_INIT_ON         MTK_SCPD_KEEP_DEFAULT_OFF
++ *   BUS_PROT_IGN(IFR_TYPE,...)      BUS_PROT_WR_IGN(INFRA, ...)
++ *
++ * The vendor IS_PWR_CON_ON capability is not a "flag" in mainline, but
++ * mainline's per-domain status register offsets exist for exactly this purpose
++ * (cf. mt6858-pm-domains.h, which reads PWR_ACK/PWR_ACK_2ND from the PWR_CON
++ * register at bits 30/31 for the same SoC generation).
++ *
++ * NOT represented because the domains are not exposed:
++ *   - MTK_SCPD_SRAM_SLP (MM_PROC_DORMANT)      -> no mainline equivalent
++ *   - MTK_SCPD_MD_OPS    (MD)                  -> MTK_SCPD_MODEM*_PWRSEQ
++ *   - MTK_SCPD_SRAM_ISO  (UFS0_SHUTDOWN)       -> MTK_SCPD_SRAM_ISO exists
++ *   - MTK_SCPD_DISABLE_INIT_ON                 -> not needed
++ *   - basic_clk_name/subsys_clk_prefix          -> clocks omitted from DT
++ *                                                 (no clk-mt6855 driver yet,
++ *                                                 clk_ignore_unused keeps the
++ *                                                 LK state)
++ */
++
++#ifndef __SOC_MEDIATEK_MT6855_PM_DOMAINS_H
++#define __SOC_MEDIATEK_MT6855_PM_DOMAINS_H
++
++#include <dt-bindings/power/mediatek,mt6855-power.h>
++
++#include "mtk-pm-domains.h"
++
++/*
++ * SPM power status registers (vendor mt6855_data.regs):
++ *   .pwr_sta_offs = 0xf34, .pwr_sta2nd_offs = 0xf38
++ */
++#define MT6855_SPM_PWR_STATUS		0x0f34
++#define MT6855_SPM_PWR_STATUS_2ND	0x0f38
++
++/*
++ * PWR_CON status bits used by MFG1/MFG2 instead of SPM_PWR_STATUS
++ * (vendor MTK_SCPD_IS_PWR_CON_ON, sta_mask = GENMASK(31, 30)).
++ */
++#define MT6855_PWR_ACK			BIT(30)
++#define MT6855_PWR_ACK_2ND		BIT(31)
++
++/* TOP_AXI_PROT_EN register blocks, INFRA_AO base 0x10001000 */
++#define MT6855_TOP_AXI_PROT_EN_MMSYS0_SET	0x0c14
++#define MT6855_TOP_AXI_PROT_EN_MMSYS0_CLR	0x0c18
++#define MT6855_TOP_AXI_PROT_EN_MMSYS0_STA	0x0c1c
++
++#define MT6855_TOP_AXI_PROT_EN_MMSYS1_SET	0x0c24
++#define MT6855_TOP_AXI_PROT_EN_MMSYS1_CLR	0x0c28
++#define MT6855_TOP_AXI_PROT_EN_MMSYS1_STA	0x0c2c
++
++#define MT6855_TOP_AXI_PROT_EN_INFRASYS0_SET	0x0c44
++#define MT6855_TOP_AXI_PROT_EN_INFRASYS0_CLR	0x0c48
++#define MT6855_TOP_AXI_PROT_EN_INFRASYS0_STA	0x0c4c
++
++#define MT6855_TOP_AXI_PROT_EN_INFRASYS1_SET	0x0c54
++#define MT6855_TOP_AXI_PROT_EN_INFRASYS1_CLR	0x0c58
++#define MT6855_TOP_AXI_PROT_EN_INFRASYS1_STA	0x0c5c
++
++#define MT6855_TOP_AXI_PROT_EN_EMISYS0_SET	0x0c64
++#define MT6855_TOP_AXI_PROT_EN_EMISYS0_CLR	0x0c68
++#define MT6855_TOP_AXI_PROT_EN_EMISYS0_STA	0x0c6c
++
++#define MT6855_TOP_AXI_PROT_EN_MD0_SET		0x0ca4
++#define MT6855_TOP_AXI_PROT_EN_MD0_CLR		0x0ca8
++#define MT6855_TOP_AXI_PROT_EN_MD0_STA		0x0cac
++
++/* Bus protection bits (vendor scpsys.h) */
++
++#define MT6855_TOP_AXI_PROT_EN_MMSYS0_DISP	(BIT(0) | BIT(1) | BIT(18))
++
++#define MT6855_TOP_AXI_PROT_EN_MMSYS1_DISP	(BIT(11) | BIT(14) | BIT(15))
++
++#define MT6855_TOP_AXI_PROT_EN_MMSYS1_MM_INFRA	(BIT(1) | BIT(2) | BIT(3) | BIT(6))
++#define MT6855_TOP_AXI_PROT_EN_INFRASYS1_MM_INFRA	BIT(11)
++#define MT6855_TOP_AXI_PROT_EN_MMSYS1_MM_INFRA_2ND	(BIT(0) | BIT(4) | \
++							 BIT(5) | GENMASK(15, 7))
++#define MT6855_TOP_AXI_PROT_EN_INFRASYS0_MM_INFRA	BIT(16)
++#define MT6855_TOP_AXI_PROT_EN_EMISYS0_MM_INFRA	(BIT(20) | BIT(21))
++
++#define MT6855_TOP_AXI_PROT_EN_MD0_MFG1		BIT(0)
++#define MT6855_TOP_AXI_PROT_EN_MD0_MFG1_2ND	BIT(1)
++#define MT6855_TOP_AXI_PROT_EN_EMISYS0_MFG1	(BIT(18) | BIT(19))
++#define MT6855_TOP_AXI_PROT_EN_MD0_MFG1_3RD	BIT(2)
++#define MT6855_TOP_AXI_PROT_EN_MD0_MFG1_4RD	BIT(3)
++
++/*
++ * Only the four domains needed by DRM/KMS and the GPU are described.  The
++ * remaining entries of the array (indices 0-11, 14, 15) stay zeroed and no
++ * DT child node refers to them, so genpd_xlate_onecell() returns -ENOENT for
++ * them and this driver never touches their MTCMOS or bus protection.
++ *
++ * Do NOT add CONN, UFS0_SHUTDOWN, MD, AUDIO or PMIC-adjacent domains here:
++ *   - CONN powers CONNSYS/Wi-Fi/BT; gating it takes down wlan0 permanently
++ *     until the next boot (the vendor WMT driver owns the sequence).
++ *   - UFS0_SHUTDOWN is the UFS shutdown LDO/MTCMOS; a mistake here kills
++ *     UFS and the rootfs.
++ *   - MD/AUDIO are owned by firmware/module drivers that are not in mainline.
++ */
++static const struct scpsys_domain_data scpsys_domain_data_mt6855[] = {
++	[MT6855_POWER_DOMAIN_DISP] = {
++		.name = "disp",
++		.sta_mask = BIT(25),
++		.ctl_offs = 0x0e64,
++		.pwr_sta_offs = MT6855_SPM_PWR_STATUS,
++		.pwr_sta2nd_offs = MT6855_SPM_PWR_STATUS_2ND,
++		.sram_pdn_bits = GENMASK(8, 8),
++		.sram_pdn_ack_bits = GENMASK(12, 12),
++		.bp_cfg = {
++			BUS_PROT_WR_IGN(INFRA,
++					MT6855_TOP_AXI_PROT_EN_MMSYS0_DISP,
++					MT6855_TOP_AXI_PROT_EN_MMSYS0_SET,
++					MT6855_TOP_AXI_PROT_EN_MMSYS0_CLR,
++					MT6855_TOP_AXI_PROT_EN_MMSYS0_STA),
++			BUS_PROT_WR_IGN(INFRA,
++					MT6855_TOP_AXI_PROT_EN_MMSYS1_DISP,
++					MT6855_TOP_AXI_PROT_EN_MMSYS1_SET,
++					MT6855_TOP_AXI_PROT_EN_MMSYS1_CLR,
++					MT6855_TOP_AXI_PROT_EN_MMSYS1_STA),
++		},
++	},
++	[MT6855_POWER_DOMAIN_MM_INFRA] = {
++		.name = "mm_infra",
++		.sta_mask = BIT(27),
++		.ctl_offs = 0x0e6c,
++		.pwr_sta_offs = MT6855_SPM_PWR_STATUS,
++		.pwr_sta2nd_offs = MT6855_SPM_PWR_STATUS_2ND,
++		.sram_pdn_bits = GENMASK(8, 8),
++		.sram_pdn_ack_bits = GENMASK(12, 12),
++		.bp_cfg = {
++			BUS_PROT_WR_IGN(INFRA,
++					MT6855_TOP_AXI_PROT_EN_MMSYS1_MM_INFRA,
++					MT6855_TOP_AXI_PROT_EN_MMSYS1_SET,
++					MT6855_TOP_AXI_PROT_EN_MMSYS1_CLR,
++					MT6855_TOP_AXI_PROT_EN_MMSYS1_STA),
++			BUS_PROT_WR_IGN(INFRA,
++					MT6855_TOP_AXI_PROT_EN_INFRASYS1_MM_INFRA,
++					MT6855_TOP_AXI_PROT_EN_INFRASYS1_SET,
++					MT6855_TOP_AXI_PROT_EN_INFRASYS1_CLR,
++					MT6855_TOP_AXI_PROT_EN_INFRASYS1_STA),
++			BUS_PROT_WR_IGN(INFRA,
++					MT6855_TOP_AXI_PROT_EN_MMSYS1_MM_INFRA_2ND,
++					MT6855_TOP_AXI_PROT_EN_MMSYS1_SET,
++					MT6855_TOP_AXI_PROT_EN_MMSYS1_CLR,
++					MT6855_TOP_AXI_PROT_EN_MMSYS1_STA),
++			BUS_PROT_WR_IGN(INFRA,
++					MT6855_TOP_AXI_PROT_EN_INFRASYS0_MM_INFRA,
++					MT6855_TOP_AXI_PROT_EN_INFRASYS0_SET,
++					MT6855_TOP_AXI_PROT_EN_INFRASYS0_CLR,
++					MT6855_TOP_AXI_PROT_EN_INFRASYS0_STA),
++			BUS_PROT_WR_IGN(INFRA,
++					MT6855_TOP_AXI_PROT_EN_EMISYS0_MM_INFRA,
++					MT6855_TOP_AXI_PROT_EN_EMISYS0_SET,
++					MT6855_TOP_AXI_PROT_EN_EMISYS0_CLR,
++					MT6855_TOP_AXI_PROT_EN_EMISYS0_STA),
++		},
++	},
++	[MT6855_POWER_DOMAIN_MFG1] = {
++		.name = "mfg1",
++		.sta_mask = MT6855_PWR_ACK,
++		.sta2nd_mask = MT6855_PWR_ACK_2ND,
++		.ctl_offs = 0x0ebc,
++		.pwr_sta_offs = 0x0ebc,
++		.pwr_sta2nd_offs = 0x0ebc,
++		.sram_pdn_bits = GENMASK(8, 8),
++		.sram_pdn_ack_bits = GENMASK(12, 12),
++		.bp_cfg = {
++			BUS_PROT_WR_IGN(INFRA,
++					MT6855_TOP_AXI_PROT_EN_MD0_MFG1,
++					MT6855_TOP_AXI_PROT_EN_MD0_SET,
++					MT6855_TOP_AXI_PROT_EN_MD0_CLR,
++					MT6855_TOP_AXI_PROT_EN_MD0_STA),
++			BUS_PROT_WR_IGN(INFRA,
++					MT6855_TOP_AXI_PROT_EN_MD0_MFG1_2ND,
++					MT6855_TOP_AXI_PROT_EN_MD0_SET,
++					MT6855_TOP_AXI_PROT_EN_MD0_CLR,
++					MT6855_TOP_AXI_PROT_EN_MD0_STA),
++			BUS_PROT_WR_IGN(INFRA,
++					MT6855_TOP_AXI_PROT_EN_EMISYS0_MFG1,
++					MT6855_TOP_AXI_PROT_EN_EMISYS0_SET,
++					MT6855_TOP_AXI_PROT_EN_EMISYS0_CLR,
++					MT6855_TOP_AXI_PROT_EN_EMISYS0_STA),
++			BUS_PROT_WR_IGN(INFRA,
++					MT6855_TOP_AXI_PROT_EN_MD0_MFG1_3RD,
++					MT6855_TOP_AXI_PROT_EN_MD0_SET,
++					MT6855_TOP_AXI_PROT_EN_MD0_CLR,
++					MT6855_TOP_AXI_PROT_EN_MD0_STA),
++			BUS_PROT_WR_IGN(INFRA,
++					MT6855_TOP_AXI_PROT_EN_MD0_MFG1_4RD,
++					MT6855_TOP_AXI_PROT_EN_MD0_SET,
++					MT6855_TOP_AXI_PROT_EN_MD0_CLR,
++					MT6855_TOP_AXI_PROT_EN_MD0_STA),
++		},
++		.caps = MTK_SCPD_KEEP_DEFAULT_OFF,
++	},
++	[MT6855_POWER_DOMAIN_MFG2] = {
++		.name = "mfg2",
++		.sta_mask = MT6855_PWR_ACK,
++		.sta2nd_mask = MT6855_PWR_ACK_2ND,
++		.ctl_offs = 0x0ec0,
++		.pwr_sta_offs = 0x0ec0,
++		.pwr_sta2nd_offs = 0x0ec0,
++		.sram_pdn_bits = GENMASK(8, 8),
++		.sram_pdn_ack_bits = GENMASK(12, 12),
++		.caps = MTK_SCPD_KEEP_DEFAULT_OFF,
++	},
++};
++
++/*
++ * Vendor subdomain: MM_INFRA is the parent of DISP (one of many in the vendor
++ * table; the others are not exposed).  MFG1/MFG2 have no parent in the vendor
++ * table and are left independent.
++ *
++ * Modelled in DT by nesting power-domain@c (DISP) inside power-domain@d
++ * (MM_INFRA); mtk-pm-domains' scpsys_add_subdomain() then calls
++ * pm_genpd_add_subdomain(MM_INFRA, DISP).
++ */
++static const struct scpsys_soc_data mt6855_scpsys_data = {
++	.domains_data = scpsys_domain_data_mt6855,
++	.num_domains = MT6855_POWER_DOMAIN_NR,
++	.type = SCPSYS_MTCMOS_TYPE_DIRECT_CTL,
++};
++
++#endif /* __SOC_MEDIATEK_MT6855_PM_DOMAINS_H */
+--- /dev/null
++++ b/include/dt-bindings/power/mediatek,mt6855-power.h
+@@ -0,0 +1,36 @@
++/* SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause) */
++/*
++ * Copyright (c) 2021 MediaTek Inc.
++ *
++ * MT6855 SCPSYS power domain IDs.
++ *
++ * Copied verbatim from the vendor tree:
++ *   beryl-u-oss/include/dt-bindings/power/mt6855-power.h
++ * The IDs are part of the ABI between the DT and the kernel, they must not
++ * be renumbered.
++ */
++
++#ifndef _DT_BINDINGS_POWER_MEDIATEK_MT6855_POWER_H
++#define _DT_BINDINGS_POWER_MEDIATEK_MT6855_POWER_H
++
++#define MT6855_POWER_DOMAIN_MD				0
++#define MT6855_POWER_DOMAIN_CONN			1
++#define MT6855_POWER_DOMAIN_UFS0_SHUTDOWN		2
++#define MT6855_POWER_DOMAIN_AUDIO			3
++#define MT6855_POWER_DOMAIN_ISP_MAIN			4
++#define MT6855_POWER_DOMAIN_ISP_DIP1			5
++#define MT6855_POWER_DOMAIN_ISP_IPE			6
++#define MT6855_POWER_DOMAIN_VDE0			7
++#define MT6855_POWER_DOMAIN_VEN0			8
++#define MT6855_POWER_DOMAIN_CAM_MAIN			9
++#define MT6855_POWER_DOMAIN_CAM_SUBA			10
++#define MT6855_POWER_DOMAIN_CAM_SUBB			11
++#define MT6855_POWER_DOMAIN_DISP			12
++#define MT6855_POWER_DOMAIN_MM_INFRA			13
++#define MT6855_POWER_DOMAIN_MM_PROC_DORMANT		14
++#define MT6855_POWER_DOMAIN_CSI_RX			15
++#define MT6855_POWER_DOMAIN_MFG1			16
++#define MT6855_POWER_DOMAIN_MFG2			17
++#define MT6855_POWER_DOMAIN_NR				18
++
++#endif /* _DT_BINDINGS_POWER_MEDIATEK_MT6855_POWER_H */
