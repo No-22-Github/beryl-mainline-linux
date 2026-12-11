@@ -3,8 +3,8 @@
 给下一个会话/agent 的交接文件。当前 **60 Hz DSC KMS 已经在真机上跑通**，
 并且显示代码已完成三轮整理/主线化（DSC 数据表 → `dsi->dsc`/标准 PPS →
 `drm_dsc_config` 贯通到 encoder、route 1 死代码清理、逐补丁检查脚本）。
-仓库改动**全部未提交**；先读本文件，再读 `AGENTS.md`、`docs/STATUS.md`、
-`docs/TECH_DEBT.md`。
+这些改动已提交并推送（`47b850f`、`6bdcb5b`、`25b7a33`）；先读本文件，
+再读 `AGENTS.md`、`docs/STATUS.md`、`docs/TECH_DEBT.md`。
 
 ## 1. 当前设备状态
 
@@ -42,10 +42,11 @@ panel (drm_dsc_config o17_dsc_config)
   drvdata）；上游化时可以改成把 `drm_dsc_config` 放进 connector/CRTC
   atomic state 的标准 plumbing。
 
-## 3. 当前工作系列（未提交）
+## 3. 当前工作系列（已提交）
 
-工作树在 `main`，最后提交仍是 `5628acd display: integrate LK DSI backlight,
-in-tree battery and boot fixes`。`0026`–`0039` 全部未提交。
+工作树在 `main`，显示系列已提交：`47b850f display: add MT6855 KMS route 2
+DSC support`（`0026`–`0039` 与相关 DTS/脚本），另加 `6bdcb5b build:` 检查
+脚本和 `25b7a33 docs:` 文档提交。
 
 ```
 0001–0025   ... 0026 mmsys（含 OVL0→DSC0→DSI0 完整路由，无 route 1 RDMA 路由）
