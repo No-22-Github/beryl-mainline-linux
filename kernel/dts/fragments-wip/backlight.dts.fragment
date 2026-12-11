@@ -1,0 +1,94 @@
+/*
+ * Backlight-only DSI attachment for beryl (MT6855 / o17_38_0c_0a)
+ * ================================================================
+ *
+ * Appended to the stock dtbo_a entry (path A of scripts/dtb), i.e. applied by
+ * LK after the 47 stock fragments, so it wins the panel compatible and the
+ * dispsys_config status.  simpledrm, the LK framebuffer and touch are not
+ * touched.
+ *
+ * HARD PREREQUISITE -- the base DTB must be the "KMS vendor_boot final2"
+ * tree (work/kms/dts.fragment source-merged into vendor_boot, path B), which
+ * provides:
+ *   - clock-mm-disp-dsi0 / clock-mm-dsi fixed-clock stubs for dsi0's
+ *     "engine"/"digital" clocks.  The pristine base points them at the
+ *     vendor clock controller, which has no mainline driver, so mtk_dsi
+ *     would defer forever and no backlight device would ever appear.
+ *   - dsi0 clocks = <&mm_disp_dsi0_clk>, <&mm_dsi_clk>, <&mipi_tx_config0>;
+ *     the D-PHY reference is the base's clk26m.
+ * This fragment deliberately does not add clock nodes: adding root children
+ * from an LK-applied overlay is unproven here and would collide with the
+ * final2 stubs.
+ *
+ * What it does:
+ *   1. binds panel-o17-38-0c-0a to panel1@0 in LK-handover mode;
+ *   2. marks dsi0 for the same handover mode, so mtk_dsi keeps using the
+ *      video-mode VM command engine and never stops / resets / re-PLLs the
+ *      live stream;
+ *   3. disables dispsys_config so mtk-mmsys never probes, mediatek-drm never
+ *      binds, and mtk_dsi_poweron() (clk_set_rate + phy_power_on + engine
+ *      reset) can never run -- that is the known hard-hang path.
+ *
+ * Resulting userspace interface (both handled by panel-o17-38-0c-0a):
+ *   /sys/class/backlight/o17-38-0c-0a/brightness  0..4095
+ *   /sys/class/backlight/o17-38-0c-0a/bl_power   0 = on, != 0 = off
+ */
+
+&mipi_tx_config0 {
+	/*
+	 * Make the mainline MT6855 PHY data the primary match.  The base has
+	 * the same two strings in the other order and of_match walks the
+	 * whole list, so this is cosmetic, but it keeps the PHY binding
+	 * unambiguous.
+	 */
+	compatible = "mediatek,mt6855-mipi-tx", "mediatek,mipi_tx_config0";
+};
+
+&dsi0 {
+	status = "okay";
+	/*
+	 * mtk_dsi handover: do not power on, stop, mode-switch or reset the
+	 * engine.  DCS writes go through the VM command registers of the
+	 * running video stream (see 0002-drm-mediatek-mtk-dsi-lk-handover-
+	 * vm-cmd.patch).
+	 */
+	xiaomi,lk-handover;
+};
+
+&{/soc/dsi@14017000/panel1@0} {
+	compatible = "xiaomi,o17-38-0c-0a", "dsi_panel_o17_38_0c_0a_fhdp_vdo,lcm";
+	/*
+	 * LK already reset and initialized the panel (DSC on, 89-byte PPS)
+	 * and its video stream is live.  prepare() then skips the reset
+	 * pulse, the rails and the whole init sequence; the driver only
+	 * drives the DCS backlight (0x51/0x53) and screen off/on
+	 * (0x28/0x10/0x11/0x29).
+	 */
+	xiaomi,lk-handover;
+	/*
+	 * LCM_LED_EN is GPIO161; the vendor mtkfb pinctrl state
+	 * "lcm_led_en1_gpio" drove it and no mainline driver does.  In
+	 * handover mode the driver requests it GPIOD_ASIS (never drives it),
+	 * so LK's level is preserved.
+	 */
+	led-en-gpios = <&pio 161 0>;
+	status = "okay";
+};
+
+/*
+ * Vendor alternate panel on VC 1: disable so the DSI core does not create a
+ * second mipi_dsi_device.
+ */
+&{/soc/dsi@14017000/panel2@0} {
+	status = "disabled";
+};
+
+&dispsys_config {
+	/*
+	 * No DRM master.  mtk-mmsys would create the "mediatek-drm" platform
+	 * device; the atomic commit would then call mtk_dsi_poweron()
+	 * (clk_set_rate(hs) + phy_power_on() + mtk_dsi_reset_engine()) on the
+	 * live LK stream.  That is the configuration that hard-hung the SoC.
+	 */
+	status = "disabled";
+};

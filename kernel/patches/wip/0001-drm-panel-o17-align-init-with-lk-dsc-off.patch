@@ -1,0 +1,225 @@
+--- a/drivers/gpu/drm/panel/panel-o17-38-0c-0a.c
++++ b/drivers/gpu/drm/panel/panel-o17-38-0c-0a.c
+@@ -53,22 +53,41 @@
+ }
+ 
+ /*
+- * Send the vendor DSC enable + PPS.  Mainline 7.4.0-rc6 has no DSC support in
+- * mtk_dsi, so this is off by default: with the DDIC in DSC mode it would try
+- * to decode an uncompressed stream.  Enable only once the DSI host can emit
+- * DSC-compressed video.
++ * DSC control.  Mainline 7.4.0-rc6 has no host DSC support in mtk_dsi, so the
++ * default after a full panel reset is to leave the DDIC's DSC decoder off and
++ * send uncompressed RGB888.  The vendor never exercises that path: LK, the
++ * shipped module and the OSS source always send 0x9d 0x01 + PPS.  The reset
++ * default of the DDIC is therefore an assumption to be tested on hardware.
++ *
++ *   dsc=0, dsc_off_cmd=0 (default): no 0x9d write; rely on the DDIC reset
++ *                                   default being uncompressed.
++ *   dsc=0, dsc_off_cmd=1:           send 9f a5a5 / 9d 00 / 9f 5a5a, the
++ *                                   natural "DSC off" counterpart of the
++ *                                   vendor's 9d 01.  Unverified on this DDIC;
++ *                                   use only as a test.
++ *   dsc=1:                          vendor DSC enable + PPS; only valid once
++ *                                   the host can emit DSC-compressed video.
+  */
+ static bool o17_enable_dsc;
+ module_param_named(dsc, o17_enable_dsc, bool, 0444);
+ MODULE_PARM_DESC(dsc, "Send the vendor DSC enable/PPS sequence (needs host DSC support)");
+ 
++static bool o17_dsc_off_cmd;
++module_param_named(dsc_off_cmd, o17_dsc_off_cmd, bool, 0444);
++MODULE_PARM_DESC(dsc_off_cmd, "Explicitly send 9f a5a5 / 9d 00 / 9f 5a5a (unverified)");
++
+ /*
+- * Vendor: lcm_panel_fhd60_init() (dsi_panel_o17_38_0c_0a_fhdp_vdo.c:509-625).
+- * 89 commands / 367 command+payload bytes including the DSC unlock/enable/PPS
+- * block; 85 commands / 269 bytes with it skipped (default).  Commands < 0xb0
+- * go out as DCS writes, >= 0xb0 as generic writes, matching
+- * lcm_dcs_write() (:302-320).  Verified byte-for-byte against the vendor
+- * table with a script; do not reorder.
++ * Vendor: lcm_panel_fhd60_init() (dsi_panel_o17_38_0c_0a_fhdp_vdo.c:509-625),
++ * plus the eight-command B4 VINT block and the 0xb2 0x30 dimming value that
++ * are present in LK and in the shipped module (the OSS source is older and
++ * lacks them).  LK is the known-good state on this device.
++ *
++ * 97 commands / 407 command+payload bytes including the DSC block; 93
++ * commands / 307 bytes with the DSC enable/PPS block skipped, the B4 block
++ * added and LK's extra zero payload bytes on 0x11/0x29 dropped.  Commands
++ * < 0xb0 go out as DCS writes, >= 0xb0 as generic writes, matching
++ * lcm_dcs_write() (:302-320).  Verified against LK and the module
++ * disassembly; do not reorder.
+  */
+ static void o17_panel_init(struct o17_panel *ctx)
+ {
+@@ -110,6 +129,15 @@
+ 			0x2b, 0x34, 0x2b, 0x74, 0x3b, 0x74, 0x6b, 0xf4,
+ 			0x00);
+ 		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x9f, 0x5a, 0x5a);
++	} else if (o17_dsc_off_cmd) {
++		/*
++		 * Explicit DSC-off.  The vendor has no such sequence; 0x9d 0x00
++		 * is the natural counterpart of 0x9d 0x01 (the same 0x9d/0x9e
++		 * pair is used as DSC enable/PPS on other DDICs).  Test only.
++		 */
++		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x9f, 0xa5, 0xa5);
++		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x9d, 0x00);
++		mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x9f, 0x5a, 0x5a);
+ 	}
+ 
+ 	/* brightness control (0x21 for the 60 Hz/FFC mode, vendor :539-543) */
+@@ -134,7 +162,12 @@
+ 	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0x0d, 0xb2);
+ 	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb2, 0x08);
+ 	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0x0c, 0xb2);
+-	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb2, 0x20);
++	/*
++	 * LK and the shipped module's fhd120 table use 0x30 here; the OSS
++	 * source and the shipped module's fhd60 table use 0x20.  LK is the
++	 * known-good state that produced the boot splash on this device.
++	 */
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb2, 0x30);
+ 	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf7, 0x0b);
+ 	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
+ 
+@@ -201,13 +234,35 @@
+ 	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
+ 	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xfc, 0xa5, 0xa5);
+ 
+-	/* brightness to 0, wait, then display on (vendor :620-624) */
++	/* brightness to 0 (vendor :620-624) */
+ 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_CONTROL_DISPLAY, 0x28);
+ 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_SET_DISPLAY_BRIGHTNESS,
+ 				     0x00, 0x00);
+-	mipi_dsi_msleep(&dsi_ctx, 100);
++
++	/*
++	 * VINT/VGH/VGL trim block ("B4 block").  It is absent from the OSS
++	 * source but present in LK and in the shipped module (LK entries
++	 * 88-95, module 0x35a4 fhd60 / 0x4bf0 fhd120).  LK sends the closing
++	 * f0 a5a5 lock; the shipped module's fhd60 table omits it (fhd120 has
++	 * it).  Follow LK.
++	 */
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf0, 0x5a, 0x5a);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0xb5, 0xb4);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb4, 0x01, 0x00, 0x14);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0xbd, 0xb4);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb4, 0x03, 0xff);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb0, 0x00, 0x36, 0xb4);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xb4, 0x00, 0x40, 0x14,
++					 0x02, 0x80, 0x52, 0x0a, 0x41, 0x48,
++					 0x7f, 0xff, 0xff);
++	mipi_dsi_generic_write_seq_multi(&dsi_ctx, 0xf0, 0xa5, 0xa5);
++
++	/* LK waits 140 ms here; the OSS source uses 100 ms.  Follow LK. */
++	mipi_dsi_msleep(&dsi_ctx, 140);
+ 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x9f, 0xa5, 0xa5);
+ 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_SET_DISPLAY_ON);
++	/* LK has a final 10 ms delay after display on; keep it. */
++	mipi_dsi_msleep(&dsi_ctx, 10);
+ }
+ 
+ static int o17_panel_prepare(struct drm_panel *panel)
+@@ -227,12 +282,36 @@
+ 	 * come up on top of the running panel.
+ 	 */
+ 	if (ctx->lk_handover) {
++		/*
++		 * Optional experiment: keep LK's panel state but explicitly
++		 * switch the DDIC out of DSC.  The DSI host has already been
++		 * powered and reset by mtk_dsi's pre-enable, so this is not
++		 * "over the live LK stream"; it is a command-mode write before
++		 * the first mainline frame.  Only use with dsc_off_cmd=1.
++		 */
++		if (o17_dsc_off_cmd) {
++			mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x9f, 0xa5, 0xa5);
++			mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x9d, 0x00);
++			mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x9f, 0x5a, 0x5a);
++			if (dsi_ctx.accum_err) {
++				dev_err(&ctx->dsi->dev,
++					"failed to send DSC-off: %d\n",
++					dsi_ctx.accum_err);
++				return dsi_ctx.accum_err;
++			}
++		}
+ 		ctx->hbm_on = false;
+ 		ctx->prepared = true;
+ 		return 0;
+ 	}
+ 
+-	/* vendor :770-817: VCI on, 20 ms, reset pulse, init */
++	/*
++	 * vendor :770-817: VCI on, 20 ms, reset pulse, init.  The vendor
++	 * never toggles VDDI (its vddi code is commented out), so keep it
++	 * asserted, but make sure LCM_LED_EN is off while the DDIC is reset.
++	 */
++	if (ctx->led_en_gpio)
++		gpiod_set_value_cansleep(ctx->led_en_gpio, 0);
+ 	if (ctx->vddi_gpio)
+ 		gpiod_set_value_cansleep(ctx->vddi_gpio, 1);
+ 	if (ctx->vci_gpio) {
+@@ -474,7 +553,7 @@
+ 		.brightness = 1024,
+ 		.power = BACKLIGHT_POWER_OFF,
+ 	};
+-	enum gpiod_flags gpio_flags;
++	enum gpiod_flags reset_flags, vddi_flags, vci_flags, led_flags;
+ 	int ret;
+ 
+ 	ctx = devm_drm_panel_alloc(dev, struct o17_panel, panel,
+@@ -491,14 +570,31 @@
+ 	 * not touch) and skip the init sequence in prepare().
+ 	 */
+ 	ctx->lk_handover = device_property_read_bool(dev, "xiaomi,lk-handover");
+-	gpio_flags = ctx->lk_handover ? GPIOD_ASIS : GPIOD_OUT_HIGH;
++	if (ctx->lk_handover) {
++		/* Never touch any panel GPIO in handover mode. */
++		reset_flags = GPIOD_ASIS;
++		vddi_flags = GPIOD_ASIS;
++		vci_flags = GPIOD_ASIS;
++		led_flags = GPIOD_ASIS;
++	} else {
++		/*
++		 * Match the vendor power order: VCI on -> 20 ms -> reset pulse
++		 * -> init -> LED_EN on.  Request VCI and LED_EN low so probe()
++		 * does not power the panel before prepare(); reset is
++		 * deasserted (high); VDDI is never toggled.
++		 */
++		reset_flags = GPIOD_OUT_HIGH;
++		vddi_flags = GPIOD_OUT_HIGH;
++		vci_flags = GPIOD_OUT_LOW;
++		led_flags = GPIOD_OUT_LOW;
++	}
+ 
+ 	/*
+ 	 * Live DT: reset-gpios = <&pio 95 0>, vddi-gpios = <&pio 162 0>,
+ 	 * vci-gpios = <&pio 183 0>.  The vendor driver uses raw GPIO levels:
+ 	 * 1 = out of reset, so the reset pulse is 1 -> 0 (10 ms) -> 1.
+ 	 */
+-	ctx->reset_gpio = devm_gpiod_get(dev, "reset", gpio_flags);
++	ctx->reset_gpio = devm_gpiod_get(dev, "reset", reset_flags);
+ 	if (IS_ERR(ctx->reset_gpio))
+ 		return dev_err_probe(dev, PTR_ERR(ctx->reset_gpio),
+ 				     "failed to get reset-gpios\n");
+@@ -507,18 +603,18 @@
+ 	 * VDDI is never toggled by the vendor driver (all vddi handling is
+ 	 * commented out at :744-752 and :779-787); keep the I/O rail on.
+ 	 */
+-	ctx->vddi_gpio = devm_gpiod_get_optional(dev, "vddi", gpio_flags);
++	ctx->vddi_gpio = devm_gpiod_get_optional(dev, "vddi", vddi_flags);
+ 	if (IS_ERR(ctx->vddi_gpio))
+ 		return dev_err_probe(dev, PTR_ERR(ctx->vddi_gpio),
+ 				     "failed to get vddi-gpios\n");
+ 
+-	ctx->vci_gpio = devm_gpiod_get_optional(dev, "vci", gpio_flags);
++	ctx->vci_gpio = devm_gpiod_get_optional(dev, "vci", vci_flags);
+ 	if (IS_ERR(ctx->vci_gpio))
+ 		return dev_err_probe(dev, PTR_ERR(ctx->vci_gpio),
+ 				     "failed to get vci-gpios\n");
+ 
+ 	/* LCM LED/EL power enable, actively driven by vendor mtkfb (GPIO161) */
+-	ctx->led_en_gpio = devm_gpiod_get_optional(dev, "led-en", gpio_flags);
++	ctx->led_en_gpio = devm_gpiod_get_optional(dev, "led-en", led_flags);
+ 	if (IS_ERR(ctx->led_en_gpio))
+ 		return dev_err_probe(dev, PTR_ERR(ctx->led_en_gpio),
+ 				     "failed to get led-en-gpios\n");

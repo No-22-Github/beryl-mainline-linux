@@ -1,0 +1,11 @@
+--- a/drivers/gpu/drm/mediatek/mtk_dsi.c
++++ b/drivers/gpu/drm/mediatek/mtk_dsi.c
+@@ -1332,7 +1332,7 @@ static const struct mtk_dsi_driver_data mt6855_dsi_driver_data = {
+ 	.reg_cmdq_off = 0xd00,
+ 	.reg_vm_cmd_off = 0x200,
+ 	.reg_shadow_dbg_off = 0xc00,
+-	.has_shadow_ctl = true,
++	.has_shadow_ctl = false, /* vendor mt6855 need_bypass_shadow = false */
+ 	.has_size_ctl = true,
+ 	.max_data_rate_khz = 2500000,
+ };

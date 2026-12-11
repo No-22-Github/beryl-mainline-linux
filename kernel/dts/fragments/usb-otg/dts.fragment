@@ -1,0 +1,96 @@
+/*
+ * USB host/OTG on beryl: MT6375 TCPC + MUSB role switch.
+ *
+ * Fragments are merged into kernel/dts/live_mt6855_beryl.dts (vendor DTB + dtbo_a).
+ * Register/IRQ facts come from the live FDT and the vendor driver
+ * mt6855-mainline/beryl-u-oss: drivers/misc/mediatek/typec/tcpc/tcpc_mt6375.c,
+ * drivers/mfd/mt6375.c (TCPC I2C slave 0x4e, PMU/charger slave 0x34).
+ */
+
+&usb {
+	/*
+	 * OTG is required for the role switch to be registered.  The
+	 * role-switch-default-mode below keeps the glue and the T-PHY in
+	 * device mode until a Type-C host cable or userspace asks for host,
+	 * exactly like the current dr_mode = "peripheral".
+	 *
+	 * NOTE: this only works when the kernel is built with
+	 * CONFIG_USB_MUSB_DUAL_ROLE=y.  With CONFIG_USB_MUSB_GADGET=y the
+	 * mediatek glue overrides dr_mode and forces peripheral mode.
+	 */
+	dr_mode = "otg";
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
+
+	port {
+		musb_role_ep: endpoint {
+			remote-endpoint = <&mt6375_tcpc_role_ep>;
+		};
+	};
+};
+
+/*
+ * The vendor tcpc child sits in the MFD's IRQ domain and has no mainline
+ * driver.  The real device is the standalone I2C node below; disable the
+ * vendor node so a future MFD port cannot bind a second TCPC.
+ */
+&mt6375_typec {
+	status = "disabled";
+};
+
+&i2c5 {
+	mt6375_tcpc: tcpc@4e {
+		compatible = "mediatek,mt6375-tcpc";
+		reg = <0x4e>;
+		interrupt-parent = <&pio>;
+		/* GPIO 7, IRQ_TYPE_LEVEL_LOW (MT6375 shared MFD IRQ line) */
+		interrupts = <7 8>;
+		wakeup-source;
+		status = "okay";
+		/*
+		 * Do NOT point this at <&mt6375_otg_vbus>: that vendor MFD
+		 * child has no mainline driver, so fw_devlink parks this i2c
+		 * client in -EPROBE_DEFER forever ("giving up (-517)").
+		 * The driver programs the real OTG boost (0x34:0x20/0x31/
+		 * 0x32) itself and never consumes this supply.  vreg_fixed_5v
+		 * is the always-on 5 V regulator-fixed rail that the live
+		 * usb0 node already references (phandle 0x274), so the
+		 * supplier resolves.
+		 */
+		vbus-supply = <&vreg_fixed_5v>;
+
+		/*
+		 * TCPM parses the port capabilities and the role-switch graph
+		 * link from this node.  power-role = dual + try-power-role =
+		 * sink reproduces the vendor tcpc,role-def = <5> (Try.SNK);
+		 * 1.5 A Rp reproduces tcpc,rp-level = <1>.
+		 */
+		connector {
+			compatible = "usb-c-connector";
+			label = "USB-C";
+			power-role = "dual";
+			data-role = "dual";
+			try-power-role = "sink";
+			/*
+			 * No PD contract for the first bring-up: CC role
+			 * detection works without it, charging stays with the
+			 * MT6375 charger block, and tcpm needs no PDO list.
+			 */
+			pd-disable;
+			typec-power-opmode = "1.5A";
+
+			ports {
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+
+					mt6375_tcpc_role_ep: endpoint {
+						remote-endpoint = <&musb_role_ep>;
+					};
+				};
+			};
+		};
+	};
+};

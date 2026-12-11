@@ -3,18 +3,19 @@
 > 目标机型：Xiaomi Redmi Note 14 5G（`beryl`，MT6855 / Dimensity 7025-Ultra）
 > 现状：mainline Linux `7.4.0-rc6` + Debian 13 arm64，零 Android 用户态，`simpledrm` + `fbcon`
 > 本文所有"外部事实"均给出 URL；"推断/判断"均标注置信度（高 / 中 / 低）。
-> 评估日期：2026-12-10
+> 评估日期：2026-12-10；**更新日期：2026-12-11**（新增 §1.8：Mesa 已合入 BXM-8-256
+> device info、vendor DDK 25.1 KM 源码公开；结论从"固件无解"改为"两条路，均未通"）
 
 ---
 
 ## 0. 结论摘要
 
-**一句话结论：Orbital 跟 GPU 完全无关，它是 Qt 6/QML 仪表盘；今天就能在这台手机上用 `simpledrm + /dev/fb0 + Qt 软件渲染` 跑起来，2–5 人日。而"PowerVR 3D 加速"和"真 KMS"是两条独立的、以人月计的上游工程，且 GPU 路线当前卡在一个公开渠道拿不到的固件上。**
+**一句话结论：Orbital 跟 GPU 完全无关，它是 Qt 6/QML 仪表盘；今天就能在这台手机上用 `simpledrm + /dev/fb0 + Qt 软件渲染` 跑起来，2–5 人日。而"PowerVR 3D 加速"和"真 KMS"是两条独立的、以人月计的上游工程。GPU 路线所需的 OSDDK 固件仍然拿不到，但 2026-12 出现了两个转折：Mesa 已合入 BXM-8-256 的 device info（Imagination 官方在推进 Volcanic），且 vendor DDK 25.1 的完整 KM 源码是公开的、与我们手上的 `rgx.fw` 同版——多了一条不依赖 OSDDK 固件的路线。**
 
 三条关键事实（这是整个评估的地基）：
 
 1. **我们的 GPU BVNC 是 `35.3.408.101`**，与 README 里写的 "`35.3.408.101`" 是同一个数——那不是驱动版本，是 **BVNC**。Mesa 文档明确把它归为 **B-Series / Volcanic / 35.3.408.101**，Vulkan 状态 **N/A**（[Mesa PowerVR 文档](https://docs.mesa3d.org/drivers/powervr.html)）。
-2. 上游内核驱动 `drivers/gpu/drm/imagination` 的**受支持列表只有 3 颗 GPU**：`33.15.11.3`、`36.52.104.182`、`36.53.104.796`（[内核文档](https://docs.kernel.org/gpu/imagination/index.html)）。**`35.3.408.101` 不在其中**，且 Imagination 的固件仓库里**没有任何 35.x / volcanic 固件**（[imagination/linux-firmware](https://gitlab.freedesktop.org/imagination/linux-firmware)）。
+2. 上游内核驱动 `drivers/gpu/drm/imagination` 的**受支持列表只有 3 颗 GPU**：`33.15.11.3`、`36.52.104.182`、`36.53.104.796`（[内核文档](https://docs.kernel.org/gpu/imagination/index.html)）。**`35.3.408.101` 不在其中**，且 Imagination 的固件仓库里**没有任何 35.x / volcanic 固件**（[imagination/linux-firmware](https://gitlab.freedesktop.org/imagination/linux-firmware)）。**更新（2026-12-11）**：Mesa 侧已先行——MR [!46720](https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46720) 于 2026-12-01 合入，加入 Volcanic 架构与 **BXM-8-256 (35.3.408.101)** 的 device info；固件仍未发布。
 3. MT6855 在 mainline 里**除了本项目自己的 DTS，一行驱动都没有**：`grep -rl mt6855 drivers/ include/dt-bindings` 零命中，`clk-mt6855*`/`pinctrl-mt6855`/`mtk-scpsys-mt6855` 全部不存在；`mediatek-drm` 的 mmsys 兼容表里也没有 mt6855。
 
 ### 分级评级表
@@ -23,8 +24,9 @@
 |---|------|----------|------|------------------|----------|------|
 | **d** | **Orbital（软件渲染）** | 屏幕上有可交互的 Orbital 界面 | **✅ 立即可做** | **2–5 人日**（含构建/交叉编译/调参） | 触摸、亮度、LED 缺驱动（只影响功能，不影响显示） | **现在就做，这是最短路径** |
 | a | 真 KMS（mediatek-drm） | `/dev/dri/card0` 变成能 modeset 的 MTK 显示控制器，替代 simpledrm | 🔶 **C（3–6 人月）** | 3–6 人月，外加 clk/pinctrl/scpsys/PMIC 前置 1–2 人月 | MT6855 用的是 MTK "mediatek_v2" 新一代显示驱动（厂商 5.2 MB / 73 个 .c），mainline 无同代对应物；DSC/CMD/DSI-PHY/面板都要重写 | 除非要做 Wayland 桌面，否则**不要先碰** |
-| b | GPU 离屏渲染（无 KMS） | `/dev/dri/renderD128` + Vulkan compute | 🔶 **C−（有条件）** | 电源/时钟 2–4 人周；**固件=硬阻塞** | **没有 35.3.408.101 的固件**；MFG MTCMOS 上电序列需逆向；MT6855 不在上游 BVNC 白名单 | 只值得做**探测性实验**（3–5 天），不值得作为目标 |
-| c | 完整 3D 加速（DRM + Mesa pvr + Vulkan/GL） | 3D 应用跑起来 | ❌ **D（≥6 人月，且依赖厂商）** | ≥6 人月 + Mesa Volcanic 落地 + 固件公开 | 三重外部依赖（内核 Volcanic、Mesa Volcanic、"N/A" 的 Vulkan 状态、固件缺失） | 现阶段**判定不可行** |
+| b | GPU 离屏渲染（无 KMS，走 mainline `powervr`） | `/dev/dri/renderD128` + Vulkan compute | 🔶 **C−（有条件）** | 电源/时钟 2–4 人周；**OSDDK 固件仍未发布** | **没有 `rogue_35.3.408.101_v1.fw`**；MFG MTCMOS 上电序列需逆向；MT6855 不在上游 BVNC 白名单 | 只值得做**探测性实验**（3–5 天）；固件到手才立项 |
+| b′ | **vendor DDK 25.1 KM 移植**（用现有 `rgx.fw`，不依赖 OSDDK 固件） | `/dev/dri/renderD128` + Mesa `pvrsrvkm` winsys | 🔶 **C（数周–数月）** | DDK 25.1 源码公开且与本机固件同版；移植 + MTK glue + API 适配 | 6.12/6.18 代码移植到 7.4；`gpufreq`/GED/GPUEB 依赖要替换；Mesa DDK 25.1 ABI 补丁只在未合并的 MR 里 | 只有明确要做 GPU 时才立项 |
+| c | 完整 3D 加速（DRM + Mesa pvr + Vulkan/GL） | 3D 应用跑起来 | ❌ **D（≥6 人月，且依赖厂商）** | ≥6 人月 + Mesa Volcanic 落地 + 固件公开 | 三重外部依赖（内核 Volcanic、Mesa Volcanic、固件未发布）；Mesa 对 BXM-8-256 仍是 "N/A" | 现阶段**不立项**；Mesa 已在动，等内核/固件 |
 | d′ | Orbital + GPU | 用 GPU 跑 Qt Quick | ❌ **不可行/无意义** | — | Mesa pvr **只有 Vulkan、没有 GL/GLES/EGL**；Qt eglfs 需要 EGL+GBM，pvr 提供不了 | 不要在"给 Orbital 加 GPU"上投入 |
 
 **给决策者的翻译**：想"把 Orbital 跑起来"→ 今天就能做，且**不需要** GPU、不需要 KMS。想"把 GPU 驱动起来"→ 是一个跨季度、依赖 Imagination 和上游社区的独立课题，与本机 Orbital 目标无因果关系。
@@ -81,9 +83,11 @@ filename = pvr_build_firmware_filename(pvr_dev, "powervr/rogue", PVR_FW_VERSION_
 
 即本机需要的文件是 **`/lib/firmware/powervr/rogue_35.3.408.101_v1.fw`**。
 
-- 上游仅声明/分发 3 个固件：`MODULE_FIRMWARE("powervr/rogue_33.15.11.3_v1.fw")`、`rogue_36.52.104.182_v1.fw`、`rogue_36.53.104.796_v1.fw`。
+- 上游内核声明/分发 3 个固件：`MODULE_FIRMWARE("powervr/rogue_33.15.11.3_v1.fw")`、`rogue_36.52.104.182_v1.fw`、`rogue_36.53.104.796_v1.fw`；Imagination 的固件分支另有 `rogue_36.56.104.183_v1.fw`（BXM-4-64 的另一个 BVNC）等共 16 个文件。
 - Imagination 的固件仓库里**没有任何 `35.*`、也没有任何 `volcanic_*` 文件**（全部是 `rogue_4.*/5.9/15.5/22.*/33.15/36.*`）：[gitlab.freedesktop.org/imagination/linux-firmware](https://gitlab.freedesktop.org/imagination/linux-firmware)。
 - 前缀永远是 `powervr/rogue`（**驱动里根本没有 `volcanic` 前缀的分支**，全树 `grep -i volcanic` 只命中 2 处注释）。
+
+**2026-12-11 复查**：kernel.org 与 Imagination 仓库仍无 `rogue_35.3.408.101_v1.fw`；GitHub 文件名搜索 0 命中，BVNC 只出现在各 BSP 的 DDK **KM 头文件**里（`rgxcore_km_35.3.408.101.h` / `rgxconfig_km_35.V.408.101.h`），没有任何固件二进制。获取渠道只剩两个：① 向 Imagination 提 issue（该仓库按 BVNC 受理；先例：BXM-4-64 `36.56.104.183` 于 2025-09-08 [请求（issue #12）](https://gitlab.freedesktop.org/imagination/linux-firmware/-/issues/12)，IMG 的 Alessio Belle 于 2025-09-17 提交 [`0fb5cfd8`](https://gitlab.freedesktop.org/imagination/linux-firmware/-/commit/0fb5cfd826ae848f4ab25ac43a123c611f3a9e5c) 新增 `powervr/rogue_36.56.104.183_v1.fw`，commit message 明写 `Requested by the community [1]` 并引用该 issue——**8 天 21 小时**（issue 本身至今未关）；当前 17 个 issue 中**没有** BXM-8-256 的请求）；② 不走 OSDDK，直接移植公开的 vendor DDK 25.1 KM（见 §1.8）。
 
 **推断（高置信度）**：拿不到 `rogue_35.3.408.101_v1.fw`，内核驱动就起不来。厂商 Android DDK 里虽然可能有该 GPU 的固件（`rgx.ko`/vendor 分区里的 DDK 固件），但那是 MediaTek 私有 DDK 的固件格式/ABI，**与上游 pvr 的 `_v1` FWIF ABI 不是一回事**；能否直接互换属于**未验证、低置信度**（见 §4 路线 b 的实验建议）。
 
@@ -154,15 +158,32 @@ regmap_write(map, 0xa0, 0x08000000);
 关键点：
 
 - **Mesa 认识我们这颗 GPU**：`src/imagination/common/device_info/bxm-8-256.h` 存在（Copyright 2026），内容为 `.device_id = 0x35010101, .public_name = "BXM-8-256", .arch = PVR_DEVICE_ARCH_VOLCANIC`，BVNC `b=35, v=3, n=408, c=101`，quirk `brn70165`/`brn74056`。→ [raw 链接](https://gitlab.freedesktop.org/mesa/mesa/-/raw/main/src/imagination/common/device_info/bxm-8-256.h)
+- 这不是社区补丁：**Imagination 的 Frank Binns 在 2026-12-01 把 Volcanic 架构和 BXM-8-256/AXM-8-256 device info 合入 Mesa main**（[MR !46720](https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46720)，commit `pvr: add device info for BXM-8-256 (35.3.408.101)`），MR 描述写明是"两颗我们正在支持（working to support）的 Volcanic 核"。Mesa 文档现在把 BXM-8-256 列在 *currently in active development*，不是 unsupported。
 - 但 **Vulkan 列是 N/A**，即"没有任何 Vulkan 版本通过 conformance"，必须 `PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1` 才允许启动，官方措辞是"可能不稳定/花屏"。
 - **Mesa pvr 只有 Vulkan，没有 GL/GLES/EGL gallium 驱动**（Mesa 的 PowerVR 是 Vulkan-only）。→ **不能给 Qt/eglfs 提供 EGL/GLES**，这是路线 d′ 直接被判死的根本原因。
+- Mesa 树内有两套 winsys：`winsys/powervr`（mainline `DRM_IOCTL_PVR_*`）和 `winsys/pvrsrvkm`（DDK `DRM_IOCTL_SRVKM_*`，`src/imagination/vulkan/winsys/pvrsrvkm/`）。后者说明 Mesa 本身就能驱动 **vendor DDK 内核模块**——这是 §1.8 路线 b′ 的技术基础。
 - 发行版现实：**Debian 13 (trixie) arm64 的 `mesa-vulkan-drivers` 里没有 `libvulkan_pvr.so`**（文件列表只有 broadcom/freedreno/gfxstream/**lvp**/nouveau/panfrost/radeon/virtio；`packages.debian.org` 内容检索 `libvulkan_pvr.so` 在 trixie/arm64 无结果）。→ 想用 pvr 必须**自己编 Mesa**（≥ 含该 device_info 的版本），并接受"broken driver"开关。
 
-### 1.7 上游进度参考（说明"这条线是活的，但不包括我们"）
+### 1.7 上游进度参考（Mesa 已覆盖本机，内核还没有）
 
 - 驱动在 **Linux 6.8** 合入（Rogue，ARM64），后续扩展到 RISC-V（TH1520/BXM-4-64，14 个补丁）——[Phoronix/Design&Reuse 摘要](https://www.design-reuse.com/news/16645-imagination-powervr-driver-being-extended-to-work-on-risc-v)。
 - 2026-07 有人把 **BXM-4-64 MC1 从 experimental 提升为 supported**（Vulkan CTS 1.4.5.3 只剩少量失败，固件已上游）——[lkml 补丁](https://lkml.iu.edu/hypermail/linux/kernel/2607.2/07469.html)。
-- 这些都**不覆盖 Volcanic / BXM-8-256**。Mesa 侧 2026 年才加入 `bxm-8-256.h` 的 device info，说明"有人开始关注"，但**内核侧还没有任何 BXM-8-256 补丁**。
+- 这些都**不覆盖 Volcanic / BXM-8-256**。Mesa 侧已在 2026-12 合入 `bxm-8-256.h` 的 device info，但**内核侧还没有任何 BXM-8-256/Volcanic 补丁**。
+
+### 1.8 2026-12 的新进展（2026-12-11 复查）
+
+这一节改变了 §0/§4 的取舍，按重要性排序：
+
+1. **Mesa 已官方支持本机 GPU 的 device info**：MR [!46720](https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46720)（Imagination，2026-12-01 合入 main）加入 Volcanic 架构 + BXM-8-256 (`35.3.408.101`) / AXM-8-256 (`30.3.408.101`)；文档分类是 *active development*，Vulkan 仍 `N/A`。**内核侧未跟进**：`pvr_gpu_support_level()` 仍是 3 个 Rogue BVNC。2026-10/11 有一组 IMG 的 "META firmware header arch-independent" 补丁，是否直接为 Volcanic 固件铺路尚未确认。
+2. **固件仍不存在**（§1.3 已复查）：`rogue_35.3.408.101_v1.fw` 在 linux-firmware、Imagination 仓库、GitHub、搜索引擎均 0 命中；`35.3.408.101` 只出现在 DDK 的 KM 头文件里。
+3. **vendor DDK 25.1 KM 源码是公开的，且与本机固件完全同版**：`m25.1RTM6715691`，`include/config_kernel_user_mt6855.h` 直接选择 `cores/rgxcore_km_35.3.408.101.h`，并带 `services/system/volcanic/rgx_mtk/mt6855/mtk_mfgsys.c` 平台 glue。可用的镜像：
+   - [YaAlex3/kernel_xiaomi_tanzanite-mediatek_modules](https://github.com/YaAlex3/kernel_xiaomi_tanzanite-mediatek_modules/tree/lineage-24.0/gpu/gpu_rgx/m25.1RTM6715691)（`lineage-24.0`）
+   - [mt6789-transsion/android_vendor_mediatek_kernel_modules-6.12](https://github.com/mt6789-transsion/android_vendor_mediatek_kernel_modules-6.12/tree/lineage-23.2/gpu/gpu_rgx/m25.1RTM6715691)
+   - `ramabondanp/alps-vendor_mediatek_kernel_modules` 分支 **`x6871-android17-6.18`**（2026-12-10 更新）——说明这版 DDK 已被维护到 6.18，向 7.4 移植的 API 跨度可控。
+
+   → **这是不依赖 OSDDK 固件的替代路线（b′）**：把 DDK 25.1 KM 编到 7.4，用现有 `rgx.fw`（本机 sha256 `184e4c15…`）启动。代价是 `gpufreq`/GED/GPUEB 平台依赖、PDVFS 和 API 适配，工作量按周–月计。
+4. **Mesa 已有 `winsys/pvrsrvkm` 后端**（`DRM_IOCTL_SRVKM_*`，与 mainline `DRM_IOCTL_PVR_*` 并列）。社区 MR [!45578](https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45578)/!45579（分支 `bxm-ddk25-offline`）为它补 DDK 25.1 的 PMR ABI，并从 `pvrsrvkm.ko` 校对 BXM-8-256 的 feature table（`num_clusters=1`、`slc_cache_line_size=1024`、tile 32×32）。MR 未合并，但证明"DDK 25.1 KM + Mesa + BXM-8-256"这个组合有人跑过。
+5. **结论**：(a) 仍卡在 IMG 的 OSDDK 固件；(b′) 是真实的替代，但属于"移植一个厂商 DDK"级别的工作，不是探测性实验。固件请求依然是最便宜的一步。
 
 ---
 
@@ -221,7 +242,7 @@ gpufreq: gpufreq {                      /* GPU DVFS 用到的全部侧向资源 
 | **EFUSE（`0x11c10000`）速度 bin / OPP** | 无 nvmem | 厂商 `gpufreq_mt6855.c`（3421 行，含 `__gpufreq_asensor_read_efuse`） | 中 | 1–2 人周（仅 DVFS 需要） | ❌ 基础功能不需要 |
 | **GPU DVFS/GPUEB** | 无 | 厂商 `gpufreq/v2` 共 ~5.5k 行 + GPUEB 协处理器固件 | **高** | **1–2 人月** | ❌ 先固定 480 MHz |
 | **IOMMU / M4U** | 无 mt6855 iommu | 上游 `mtk_iommu` | 中 | 1–2 人周 | ❌（powervr 用自己的 GPUVM，MT8173 无 iommus） |
-| **GPU 固件 `rogue_35.3.408.101_v1.fw`** | **不存在** | 需 Imagination 发布 | **阻塞** | 不可控 | ✅ 必需（且**当前无解**） |
+| **GPU 固件 `rogue_35.3.408.101_v1.fw`** | **仍不存在（2026-12-11 复查）** | 需 Imagination 发布；或路线 b′ 用现成 `rgx.fw` + DDK 25.1 KM | **路线 a 阻塞** | 不可控 | 路线 a 必需；**b′ 不需要** |
 | **DT 节点 + compatible** | 无 | mt8173 节点 | 低 | 1–2 人日 | ✅ |
 | **mediatek-drm（显示/KMS）** | 无 mt6855 mmsys | 无同代 mainline 对应物（厂商 `mediatek_v2` 5.2 MB） | **很高** | **2–5 人月** | ❌（属路线 a，与 GPU 解耦） |
 
@@ -302,21 +323,31 @@ README「移植说明」原话：**"目前仅在一加 6T（Snapdragon 845）上
 
 **技术上这条路是成立的**：powervr 是 render-only DRM 设备，不依赖显示控制器；它自带 GPUVM，不依赖 MTK IOMMU。产物是 `/dev/dri/renderD128` + Vulkan compute/离屏渲染，结果可以用 `/dev/fb0` 手动 blit 上屏。
 
-- 先决条件：MFG1/MFG2 + mfgcfg + MFGPLL + 上电序列（约 3–5 人周）；DT 节点 + compatible；**`rogue_35.3.408.101_v1.fw`**；`powervr.exp_hw_support=1`；Mesa 自编译 pvr + `PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1`。
+- 先决条件：MFG1/MFG2 + mfgcfg + MFGPLL + 上电序列（约 3–5 人周）；DT 节点 + compatible；**`rogue_35.3.408.101_v1.fw`**（截至 2026-12-11 仍不存在）；`powervr.exp_hw_support=1`；Mesa 自编译 pvr + `PVR_I_WANT_A_BROKEN_VULKAN_DRIVER=1`。
 - 工作量：电源/时钟 **2–4 人周**；固件 **不可控**；Mesa Volcanic 调通 **未知（N/A 状态）**。
 - 风险：**极高**。三重外部依赖：**固件不公开**（阻塞）、内核不支持该 BVNC（可绕过）、Mesa Vulkan 状态 N/A（不可绕过，只能"跑起来看看"）。
 - 第一个验证手段（**低成本、有价值**）：
   1. 读 scpsys 状态确认 MFG 是否 off（§2.3）。
   2. 加最小 DT 节点（`reg 0x13000000/0x100000`、`interrupts = <GIC_SPI 269 IRQ_TYPE_LEVEL_HIGH>`），`modprobe powervr exp_hw_support=1`，看是 `-ENODEV`（BVNC 检查）还是 `request_firmware` 失败。
   3. 从 stock 备份里搜固件：`find / -name "*.fw" | grep -i "rgx\|rogue\|pvr"`，看厂商 DDK 是否留了可读的 GPU 固件（**仅作 ABI 对照实验，低置信度**）。
-- **判断：值得花 3–5 天做"可行性探测"，但不值得立项。**
+- **判断：值得花 3–5 天做"可行性探测"，但不值得立项；2026-12 起可先做电源/时钟（不依赖固件）。**
+
+### (b′) 移植 vendor DDK 25.1 KM（用现有 `rgx.fw`，不等 Imagination）
+
+**这是 2026-12-11 复查后新增的路线。** 公开仓库里有与本机固件同版的 DDK 25.1 KM 源码（`m25.1RTM6715691`，`config_kernel_user_mt6855.h` → `rgxcore_km_35.3.408.101.h`），配套固件就是我们 OTA 里那份 `rgx.fw`；Mesa 上游也带 `winsys/pvrsrvkm`（DDK `DRM_IOCTL_SRVKM_*`）后端。
+
+- 先决条件：DDK 25.1 KM 源码（§1.8 列出的三个镜像）+ `rgx.fw`/`rgx.sh`（已在 `prebuilt/firmware/powervr/`）+ MTK 平台 glue（`rgx_mtk/mt6855/mtk_mfgsys.c`）+ Mesa 的 DDK 25.1 ABI 补丁（MR !45578，未合并，需自己维护）。
+- 工作量：**数周–数月**。主要成本是把 DDK 从 6.12/6.18 移到 7.4、替换 `gpufreq`/GED/GPUEB 依赖（vendor DDK 把电源/DVFS 全部委托给 MTK 私有栈），以及 PDVFS/secure-GPU 的裁剪。
+- 风险：**高**。DDK 是"能编译的一大坨"而不是上游风格代码；Mesa 的 v25 winsys 补丁未合并；GPUEB 仍占着 GPU 电源状态机（§2.3）。
+- 收益：**不依赖任何新的固件发布**，且走通后 Vulkan 栈（Mesa pvrsrvkm winsys）是现成的。
+- **判断：只有明确要把 GPU 作为目标时才立项；与 (a) 共享 MFG 电源/时钟前置，可以先把那部分做掉。**
 
 ### (c) 完整 3D 加速（DRM + Mesa pvr + Vulkan/GL）
 
-- 先决条件：(b) 全通 + Mesa pvr 对 Volcanic 真的能跑 + （若要 GL/GLES/EGL）**上游根本没有** → 只能 Vulkan。
-- 工作量：**≥6 人月**，且关键路径在**外部**（Imagination 上游固件 + Mesa Volcanic 成熟度）。
+- 先决条件：(b) 全通 + Mesa pvr 对 Volcanic 真的能跑 + （若要 GL/GLES/EGL）**上游根本没有** → 只能 Vulkan。2026-12 起 Mesa 侧依赖已减半：device info + Volcanic 架构已进 main（§1.6），剩下的外部依赖是**内核 Volcanic 支持 + 固件**。
+- 工作量：**≥6 人月**，且关键路径在**外部**（Imagination 上游固件 + 内核 Volcanic 补丁 + Mesa Volcanic 成熟度）。
 - 风险：**极高**，不可控。
-- **判定：现阶段不可行（D）。** 且即使成功，也**不能**让 Orbital 用上（无 EGL/GLES）。若真要做 3D 桌面，正确顺序是 (a) 之后再谈 (c)，因为 Wayland/合成器离不开 KMS。
+- **判定：现阶段不立项（D）**，但已从"无解"变成"等两个上游件"。且即使成功，也**不能**让 Orbital 用上（无 EGL/GLES）。若真要做 3D 桌面，正确顺序是 (a) 之后再谈 (c)，因为 Wayland/合成器离不开 KMS。
 
 ### (d) 跑起 Orbital
 
@@ -347,7 +378,7 @@ README「移植说明」原话：**"目前仅在一加 6T（Snapdragon 845）上
 2. MFGPLL/MFGSCPLL：`clk-mt6855.c` 已有厂商 PLL 表，按 mainline `clk-mtk` PLL 注册。
 3. `mt6855-pm-domains.h`：抄 `mt6858-pm-domains.h`/`mt6893-pm-domains.h`，MFG1 带 EMI 总线保护（偏移已确认一致）。
 4. 目标：让 GPU 域能安全上电、`devmem 0x13000000` 能读到稳定 CORE_ID（**这是里程碑，不依赖固件**）。
-5. **同时**去 Imagination 要固件：`imagination/linux-firmware` 仓库对社区有先例（BXM-4-64 就是"有人要 → 发布 → 上游"），提 issue/MR 请求 `rogue_35.3.408.101_v1.fw`；或在 Mesa/powervr IRC `#powervr`（OFTC）问。**这是唯一能解掉 (b)/(c) 的关键路径，且成本极低——务必先做。**
+5. **同时**去 Imagination 要固件：`imagination/linux-firmware` 仓库对社区有先例（BXM-4-64 `36.56.104.183` 于 2025-09-08 请求，IMG 在 2025-09-17 的 commit `0fb5cfd8` 里新增，message 明写 "Requested by the community" 并引用 issue #12——**8 天 21 小时**），但截至 2026-12-11 **17 个 issue 里没有任何 BXM-8-256 请求**——先去占位，提 issue 请求 `rogue_35.3.408.101_v1.fw`；也可以在 Mesa MR [!46720](https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46720) 下问 IMG（Frank Binns / Nick Hamilton）内核与固件计划，或去 `#powervr`（OFTC）问。**这是解掉 (a)/(c) 最便宜的一步，务必先做。** 若不发固件，备选是 (b′) 移植公开的 DDK 25.1 KM。
 
 **阶段 3（仅当"要 Wayland 桌面"才做）：mediatek-drm**
 - 不建议在阶段 0–2 之前动。若要做，先做纯寄存器级验证（§4 a 的验证手段），再决定是否投入人月。
@@ -403,13 +434,16 @@ devmem 0x13fbf000 32         # mfgcfg 门控状态（若可读）
 |---|---|---|
 | BXM-8-256 = B-Series/Volcanic，BVNC `35.3.408.101` | **高** | Mesa 官方文档 + Mesa `bxm-8-256.h` 源码 |
 | 上游内核不支持该 BVNC（会 `-ENODEV` 除非 `exp_hw_support=1`） | **高** | 树内 `pvr_device.c` 白名单 + 官方文档 |
-| 缺 `rogue_35.3.408.101_v1.fw`，且 Imagination 仓库无 35.x 固件 | **高** | 固件仓库文件列表；命名规则来自 `pvr_device.c` |
-| Mesa pvr 只有 Vulkan、Volcanic 状态 N/A、Debian 未打包 | **高** | Mesa 文档 + Debian 文件列表检索 |
+| 缺 `rogue_35.3.408.101_v1.fw`，且 Imagination 仓库无 35.x 固件 | **高** | 固件仓库文件列表（2026-12-11 复查仍成立）；命名规则来自 `pvr_device.c` |
+| Mesa 已合入 BXM-8-256 device info，IMG 在推进 Volcanic | **高** | MR !46720（2026-12-01 合入，IMG 作者）；Mesa 文档 *active development* |
+| Mesa pvr 只有 Vulkan、BXM-8-256 状态 N/A、Debian 未打包 | **高** | Mesa 文档 + Debian 文件列表检索 |
+| vendor DDK 25.1 KM 源码公开且配置匹配本机（35.3.408.101 / MT6855） | **高** | `m25.1RTM6715691` 三个公开镜像 + `config_kernel_user_mt6855.h` |
+| DDK 25.1 KM 可移植到 7.4 并与 Mesa `pvrsrvkm` winsys 跑通 | **中低** | 6.18 分支 + Mesa winsys + 未合并的 MR !45578；未验证 |
 | MT6855 GPU 资源（`0x13000000`、SPI 269、MFG1/2、`0x13fbf000`/`0x13fa0000`/`0x13f90000`） | **高** | 厂商 `mt6855.dts`、`mtk-scpsys-mt6855.c`（本地 GPL 源码） |
 | MT6855 在 mainline 无任何驱动 | **高** | 树内 grep |
 | MFG 域"默认关断"，不做电源域直接读 GPU 寄存器会挂 | **中高** | MTK 平台行为 + scpsys 数据；**未在本机实测** |
 | GPU 上电需要 MFG_RPC/私有 corerswitch 序列 | **中** | mt8173 mfgtop 先例；MT6855 具体寄存器未验证 |
-| 厂商 DDK 固件能否喂给上游 pvr | **低** | 未验证（建议做 1 天实验再下结论） |
+| 厂商 DDK 固件能否喂给上游 pvr | **低** | 未验证（b′ 不依赖此假设，它改用 vendor DDK KM） |
 | Orbital 在 linuxfb + software 上 1080×2400 可用 | **中高** | Qt 支持该组合；帧率未实测 |
 | 路线 (a) 3–6 人月 | **中** | 基于 mediatek_v2 规模与 mainline 无同代对应物的判断 |
 | 显示相关寄存器/LK 点亮状态可读 | **中** | 推断自 simpledrm 能工作；未逐个验证 |
@@ -440,6 +474,15 @@ devmem 0x13fbf000 32         # mfgcfg 门控状态（若可读）
 - 上游 binding：<https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/Documentation/devicetree/bindings/gpu/img,powervr-rogue.yaml>
 - Mesa PowerVR 状态表（BXM-8-256 = Volcanic 35.3.408.101，Vulkan N/A）：<https://docs.mesa3d.org/drivers/powervr.html>
 - Mesa `bxm-8-256.h`：<https://gitlab.freedesktop.org/mesa/mesa/-/raw/main/src/imagination/common/device_info/bxm-8-256.h>
+- Mesa MR !46720（Volcanic 架构 + BXM-8-256/AXM-8-256 device info，2026-12-01 合入）：<https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/46720>
+- Mesa `winsys/pvrsrvkm`（DDK `DRM_IOCTL_SRVKM_*` 后端）：<https://gitlab.freedesktop.org/mesa/mesa/-/tree/main/src/imagination/vulkan/winsys/pvrsrvkm>
+- Mesa MR !45578（DDK 25.1 PMR ABI + BXM-8-256 feature table，未合并）：<https://gitlab.freedesktop.org/mesa/mesa/-/merge_requests/45578>
+- vendor DDK 25.1 KM 源码（`m25.1RTM6715691`）镜像：
+  - <https://github.com/YaAlex3/kernel_xiaomi_tanzanite-mediatek_modules/tree/lineage-24.0/gpu/gpu_rgx/m25.1RTM6715691>
+  - <https://github.com/mt6789-transsion/android_vendor_mediatek_kernel_modules-6.12/tree/lineage-23.2/gpu/gpu_rgx/m25.1RTM6715691>
+  - <https://github.com/ramabondanp/alps-vendor_mediatek_kernel_modules/tree/x6871-android17-6.18/gpu/gpu_rgx/m25.1RTM6715691>
+- Imagination 固件请求先例（BXM-4-64 `36.56.104.183`）：<https://gitlab.freedesktop.org/imagination/linux-firmware/-/issues/12>
+- linux-firmware `powervr` 提交历史（2026-07-15 更新 BXM-4-64 固件）：<https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/log/powervr>
 - Imagination 固件仓库（无 35.x）：<https://gitlab.freedesktop.org/imagination/linux-firmware>
 - BXM-4-64 提升为 supported 的补丁（2026-07）：<https://lkml.iu.edu/hypermail/linux/kernel/2607.2/07469.html>
 - PowerVR 驱动 6.8 合入 + RISC-V 扩展：<https://www.design-reuse.com/news/16645-imagination-powervr-driver-being-extended-to-work-on-risc-v>

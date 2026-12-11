@@ -1,0 +1,15 @@
+--- a/Documentation/devicetree/bindings/cpufreq/cpufreq-mediatek-hw.yaml
++++ b/Documentation/devicetree/bindings/cpufreq/cpufreq-mediatek-hw.yaml
+@@ -16,7 +16,11 @@
+ 
+ properties:
+   compatible:
+-    const: mediatek,cpufreq-hw
++    oneOf:
++      - const: mediatek,cpufreq-hw
++      - items:
++          - const: mediatek,mt6855-cpufreq-hw
++          - const: mediatek,cpufreq-hw
+ 
+   reg:
+     minItems: 1

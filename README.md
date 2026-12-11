@@ -2,7 +2,13 @@
 
 Mainline Linux (`7.4.0-rc6`) + **Debian 13 (Trixie) ARM64** port for **Xiaomi Redmi Note 14 5G** (codename `beryl`, model `24094RAD4C`, MediaTek **MT6855** / Dimensity 7025-Ultra + **MT6631** CONNAC 1.x Wi-Fi).
 
-Runs pure native ARM64 Linux directly on bare metal with **zero Android userspace**, full 108 GB UFS storage, 1080×2400 AMOLED console, USB CDC-ECM Ethernet, and **working onboard Wi-Fi (`wlan0`)** — using only **22 lines of diff** on top of upstream Linux `7.4.0-rc6` plus ported out-of-tree CONNAC 1.x Wi-Fi modules.
+Runs pure native ARM64 Linux directly on bare metal with **zero Android userspace**, full 108 GB UFS storage, 1080×2400 AMOLED console, USB CDC-ECM Ethernet, working onboard Wi-Fi (`wlan0`), touchscreen, keys, cpufreq and thermal sensors.
+
+The kernel is upstream Linux `7.4.0-rc6` plus the documented patch series in
+`kernel/patches/0001`–`0018` and ported out-of-tree Wi-Fi modules. For the
+verified feature matrix, build/flash commands and known blockers, see
+[`docs/STATUS.md`](docs/STATUS.md); display is still `simpledrm`-only (no
+hardware backlight/KMS) and the GPU is blocked on unpublished firmware.
 
 ---
 
@@ -12,7 +18,12 @@ Runs pure native ARM64 Linux directly on bare metal with **zero Android userspac
 | --- | --- | --- |
 | **CPU (MT6855, 2×A78 + 6×A55)** | ✅ Working | All 8 cores online, PSCI SMP, ARMv8 Arch Timer |
 | **RAM (8 GB LPDDR4X)** | ✅ Working | 7.3 GiB usable (~140 MiB used at boot with Debian 13) |
-| **Display (1080×2400 AMOLED, 60 Hz)** | ✅ Working | Native `simpledrm` + `fbcon` (135×150 console, stride `4352` bytes / `1088` px, `memblock_mark_nomap(0xfe0c0000, 0x01f30000)`) |
+| **cpufreq (2 clusters)** | ✅ Working | `mediatek-cpufreq-hw` + LK-programmed LUT; A55 500 MHz–2.0 GHz, A78 500 MHz–2.2 GHz; LUT clipped to the board maximum |
+| **Thermal (LVTS)** | ✅ Working | 22 thermal zones (`cpu_big1`, `cpu_little1`, `gpu1`, …) |
+| **Touchscreen** | ✅ Working | FocalTech FT3519T on I2C0 `0x38`, MT-B 10 slots; `focaltech,x-max = <1057>` stretches the active area to 1080 px |
+| **Power / volume keys** | ✅ Working | VOL-DOWN via `mtk-kpd`; VOL-UP/POWER via the PMIC `mt6363_keys` module |
+| **Display (1080×2400 AMOLED, 60 Hz)** | ✅ Console only | Native `simpledrm` + `fbcon` (135×150 console, stride `4352` bytes / `1088` px, `memblock_mark_nomap(0xfe0c0000, 0x01f30000)`). No KMS and no hardware backlight; `beryl-screen off` is a software blackout |
+| **Software screen off** | ✅ Working | `beryl-screen {off,on,orbital}`: stops console/getty, unbinds fbcon and clears the framebuffer; AMOLED black pixels are off |
 | **UFS Storage (Samsung 128 GB)** | ✅ Working | `ufs-mediatek` + `sd`, full 108 GB ext4 `userdata` (`/dev/sdc73`) |
 | **USB 2.0 Gadget (`musb-hdrc` + `phy-mtk-tphy`)** | ✅ Working | CDC-ECM USB Ethernet (`172.16.42.1/24`), OpenSSH over USB |
 | **Hardware Watchdog (`mtk-wdt`)** | ✅ Working | systemd owns `/dev/watchdog` (`RuntimeWatchdogSec=15`, mtk-wdt max is 31 s) with `CONFIG_WATCHDOG_SYSFS=y`; kernel auto-kick (`WATCHDOG_HANDLE_BOOT_ENABLED=y`) remains the boot-time fallback |
@@ -22,8 +33,8 @@ Runs pure native ARM64 Linux directly on bare metal with **zero Android userspac
 | **Network Management** | ✅ Working | NetworkManager 1.52 + wpa_supplicant (nl80211) + `iw`. Wi-Fi and USB profiles preconfigured; `nmcli` manages `wlan0`, `iw` provides full nl80211 diagnostics |
 | **Docker** | ✅ Working | `docker.io` 26 (containerd/runc), overlay2 on the 108 GB ext4 userdata, nftables + legacy iptables, bridge/veth/macvlan/vxlan kernel support. See `docs/SYSTEMD_DOCKER.md` |
 | **Hardware RTC (MT6685 on SPMI)** | ✅ Working | minimal out-of-tree `drivers/mt6685_rtc` (SPMI SID 9 via the AP PMIF registers, same primitives as `wmt_drv`): read/set time, registered as `rtc0`; `beryl-hwclock.service` saves the clock on shutdown. Used by the kernel/`systemd-timesyncd` when NTP is unavailable |
-| **USB Host / Type-C Hub** | 🚧 Planned | Hardware supports USB 2.0 OTG; needs dual-role / TCPC (`mt6375`) |
-| **GPU (PowerVR IMG BXM-8-256, `35.3.408.101`)** | 🚧 Planned | Upstream `drivers/gpu/drm/imagination` (`powervr`) + MFG power domain / clocks |
+| **USB Host / Type-C Hub** | 🚧 Partial | MUSB dual-role + MT6375 TCPC patches are in; gadget/`usb0` is stable, but the role switch reports `none` at boot and host mode needs a manual role switch. No reliable automatic ID/VBUS detection |
+| **GPU (PowerVR IMG BXM-8-256, `35.3.408.101`)** | ⛔ Blocked (firmware) | Upstream `drm/imagination` needs `powervr/rogue_35.3.408.101_v1.fw`, still unpublished (request not yet filed). Mesa has BXM-8-256 device info since 2026-12; fallback is porting the public vendor DDK 25.1 KM. See `docs/GPU_ORBITAL_FEASIBILITY.md` |
 
 ---
 
@@ -35,16 +46,25 @@ Runs pure native ARM64 Linux directly on bare metal with **zero Android userspac
 ├── kernel/
 │   ├── UPSTREAM_BASE.txt                        # Upstream Linux 7.4.0-rc6 base commit
 │   ├── patches/
-│   │   ├── 0001-mt6855-beryl-mainline-7.4.patch # 22-line upstream kernel patch
-│   │   └── 0002-i2c-mt65xx-mt6855-support.patch # i2c@11b20000 probe (mt6983 match + 26MHz clock fallback)
+│   │   ├── 0001-mt6855-beryl-mainline-7.4.patch # framebuffer nomap, T-PHY, UFS initcall workaround
+│   │   ├── 0002-i2c-mt65xx-mt6855-support.patch # i2c@11b20000 probe + 26 MHz fallback
+│   │   ├── 0003–0013                            # pinctrl, LVTS/efuse, cpufreq, KPD, scpsys, I2C0 clocks
+│   │   ├── 0014–0015                            # FocalTech FT3519 touchscreen driver + Kconfig
+│   │   ├── 0016–0018                            # MT6375 TCPC + MUSB dual-role/default role
+│   │   └── wip/                                 # display/KMS/backlight/Goodix experiments (not applied)
 │   ├── configs/
 │   │   └── mt6855_beryl_defconfig               # Working kernel .config
 │   └── dts/
-│       ├── stock_mt6855_beryl_simplefb.dts      # Working DTB (SimpleFB 4352 stride, UFS, USB, WDT, CONNSYS)
+│       ├── stock_mt6855_beryl_simplefb.dts      # Working base DTB (SimpleFB 4352 stride, UFS, USB, WDT, CONNSYS)
+│       ├── live_mt6855_beryl.dts                # Reference copy of the live vendor DT
+│       ├── fragments/                           # Verified DTS fragments (pinctrl/cpufreq/keys/thermal/scpsys/usb/touch)
+│       ├── fragments-wip/                       # Display/backlight/Goodix experiments (not applied)
 │       ├── mt6855.dtsi                          # Clean minimal SoC DTSI (WIP for upstreaming)
 │       └── mt6855-xiaomi-beryl.dts              # Clean minimal board DTS (WIP for upstreaming)
 ├── drivers/
 │   ├── mt6375_batt/                             # Out-of-tree MT6375 battery/charger driver (power_supply + charge switch)
+│   ├── mt6363_keys/                             # PMIC POWER / VOL-UP polling key driver
+│   ├── mt6369_vtp/                              # MT6369 VTP 3.0 V regulator (touch supply)
 │   ├── mt6685_rtc/                              # Minimal MT6685 hardware RTC (read/set time over SPMI PMIF)
 │   ├── btif_drv/                                # AP <-> CONNSYS BTIF + APDMA transport
 │   ├── mtk_wifi_shim/                           # Minimal no-op stubs for Android-only hooks
@@ -64,15 +84,19 @@ Runs pure native ARM64 Linux directly on bare metal with **zero Android userspac
 ├── docker/Dockerfile.kbuild                     # ARM64 kernel & module build environment
 ├── scripts/
 │   ├── prepare_kernel_tree.sh                   # upstream base + patches + DTS into the Docker volume
-│   ├── build_kernel.sh                          # kernel Image + DTB + boot-mainline.img
+│   ├── build_kernel.sh                          # kernel Image -> boot-mainline.img (boot_a only)
 │   ├── build_initramfs.sh                       # init_boot-linux.img (busybox initramfs)
 │   ├── build_wifi_modules.sh                    # builds the 5 CONNAC/WMT modules (docker kbuild)
 │   ├── build_battery_module.sh                  # builds the MT6375 module (docker kbuild)
 │   ├── build_rtc_module.sh                      # builds the MT6685 RTC module (docker kbuild)
+│   ├── build_mt6363_keys.sh                     # builds the PMIC key module (docker kbuild)
+│   ├── build_mt6369_vtp.sh                      # builds the VTP regulator module (docker kbuild)
 │   ├── fetch_docker_cli.sh                      # arm64 docker CLI (trixie docker.io ships no CLI)
 │   ├── mkbootimg.py                             # AOSP boot image packer (header v4)
 │   ├── pack_mainline_images.py                  # boot_a / vendor_boot_a image packer
-│   └── extract_mtk_wifi_nvram.py                # extracts board WIFI/BT NVRAM from the stock nvram partition
+│   ├── extract_mtk_wifi_nvram.py                # extracts board WIFI/BT NVRAM from the stock nvram partition
+│   └── dtb/                                     # builds vendor_boot_a / dtbo_a from stock DTB + fragments
+├── docs/STATUS.md                               # verified working / partial / blocked matrix
 ├── docs/PORTING_NOTES.md                        # Hardware addresses, LK notes, and bringup log
 ├── docs/SYSTEMD_DOCKER.md                       # systemd / NetworkManager / Docker / RTC notes
 ├── docs/ROADMAP.md                              # hardware/function matrix + priorities + clock estimate
@@ -84,7 +108,7 @@ Runs pure native ARM64 Linux directly on bare metal with **zero Android userspac
 
 ## Key Technical Notes
 
-1. **Bootloader Warning (LK-patched unlock)**: Never flash stock `lk_a`, `lk_b`, or `preloader_raw_a/b` if your device uses an LK-patched unlock. Only touch `boot_a`, `vendor_boot_a`, `init_boot_a`, and `userdata`.
+1. **Bootloader Warning (LK-patched unlock)**: Never flash stock `lk_a`, `lk_b`, `preloader*` or `vbmeta` if your device uses an LK-patched unlock. Only touch `boot_a`, `vendor_boot_a`, `dtbo_a`, `init_boot_a`, and `userdata` (the last one wipes data).
 2. **Framebuffer (`0xfe0c0000`)**: LK allocates the live 60 Hz video-mode AMOLED framebuffer at `0xfe0c0000` with `MTK_FB_ALIGNMENT=32` (**`1088` px = `4352`-byte stride**) and marks it `map:1`. Marking it `nomap` inside `arm64_memblock_init()` avoids LK's `mblock` conflict check while allowing `simpledrm`'s `ioremap_wc()` to succeed.
 3. **USB 2.0 Gadget (`phy-mtk-tphy.c`)**: MT6855 requires the phone-product `P2C_FORCE_VBUSVALID` + `FORCE_SUSPENDM` wake sequence in `u2_phy_instance_power_on()` and `CONFIG_MUSB_PIO_ONLY=y`.
 4. **Onboard Wi-Fi (`MT6631` A-die)**:
@@ -103,26 +127,43 @@ scripts/build_initramfs.sh       # busybox initramfs -> prebuilt/init_boot-linux
 scripts/build_wifi_modules.sh    # CONNAC/WMT stack -> prebuilt/modules
 scripts/build_battery_module.sh  # MT6375 -> prebuilt/modules
 scripts/build_rtc_module.sh      # MT6685 RTC -> prebuilt/modules
+scripts/build_mt6363_keys.sh     # PMIC keys -> prebuilt/modules
+scripts/build_mt6369_vtp.sh      # VTP regulator -> prebuilt/modules
 scripts/fetch_docker_cli.sh      # arm64 docker CLI (trixie docker.io ships no CLI)
 rootfs/debian13/build_debian.sh  # systemd rootfs -> prebuilt/userdata-debian.img
 ```
 
 The kernel tree is kept in the `mt6855-linux-src` Docker volume, so rebuilds are
 incremental. `kernel/configs/mt6855_beryl_defconfig` is the source of truth and
-is re-synced after every build.
+is re-synced after every build. `build_kernel.sh` produces the `boot_a` kernel
+Image only; the runtime DTB lives in `vendor_boot_a`/`dtbo_a` and is built from
+the stock images plus `kernel/dts/fragments/`:
+
+```sh
+DTBO_IMAGE=$PWD/prebuilt/stock-dtbo_a.img \
+  scripts/dtb/build-flashables.sh
+```
+
+See `scripts/dtb/README.md` for the path A/B details and prerequisites.
 
 ---
 
 ## Quick Flash (Fastboot)
 
 ```bash
-fastboot --disable-verity --disable-verification flash vbmeta_a vbmeta.img
-fastboot flash init_boot_a prebuilt/init_boot-linux.img
+# Kernel
 fastboot flash boot_a prebuilt/boot-mainline.img
-fastboot flash vendor_boot_a prebuilt/vendor_boot-mainline.img
-fastboot flash userdata prebuilt/userdata-debian.img   # systemd image (wipes userdata)
+fastboot flash init_boot_a prebuilt/init_boot-linux.img
+# Runtime DTB (only when DT/fragments changed)
+fastboot flash vendor_boot_a scripts/dtb/out/vendor_boot-mainline-merged.img
+fastboot flash dtbo_a scripts/dtb/out/dtbo_a-beryl.img
+# Rootfs (wipes userdata; bake the Wi-Fi profile first)
+fastboot flash userdata prebuilt/userdata-debian.img
 fastboot reboot
 ```
+
+**Never flash** `lk_a`, `lk_b`, `preloader*` or `vbmeta`. Keep stock
+`dtbo_a`/`vendor_boot_a` backups for recovery; see `scripts/dtb/README.md`.
 
 After boot, connect via USB Ethernet (`172.16.42.1`) or your Wi-Fi LAN IP:
 ```bash
@@ -141,6 +182,8 @@ docker info
 docker run --rm -p 8080:80 nginx     # bridge + NAT smoke test
 zramctl; free -h                     # zram0 swap (min(ram/2, 4G), zstd)
 busybox hwclock -u -r                # MT6685 hardware RTC
+beryl-screen orbital                 # start Orbital on simpledrm (touch on event2)
+beryl-screen off                     # software screen off (AMOLED black pixels)
 reboot-fastboot                      # reboot to fastboot (TOPRGU boot-mode)
 ```
 

@@ -31,3 +31,7 @@ __pycache__/
 
 # Local Wi-Fi credentials for the NetworkManager profile
 *.nmconnection
+
+# Parallel bring-up scratch + DTB build outputs
+work/
+scripts/dtb/out/

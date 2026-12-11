@@ -1,0 +1,779 @@
+--- a/drivers/thermal/mediatek/lvts_thermal.c
++++ b/drivers/thermal/mediatek/lvts_thermal.c
+@@ -62,7 +62,28 @@
+ #define LVTS_PROTTB(__base)		(__base + 0x00C8)
+ #define LVTS_PROTTC(__base)		(__base + 0x00CC)
+ #define LVTS_CLKEN(__base)		(__base + 0x00E4)
++#define LVTS_SPARE0(__base)		(__base + 0x00F0)
++
++/*
++ * LVTS_CONFIG bit 24 is set while an indirect device access (read or
++ * write) is in flight.  Polling it makes the configuration sequence
++ * reliable on the MediaTek boot chains that program the controller
++ * through the same interface.
++ */
++#define LVTS_CONFIG_ACCESS_START	BIT(24)
++
++/*
++ * The vendor boot chain (LK) initialises and calibrates LVTS before
++ * starting the kernel and leaves the magic value below in SPARE0 of
++ * every thermal controller.  When it is present the hardware must not
++ * be reset or re-programmed: doing so drops the 113.5 C hardware
++ * protection trip that LK armed.
++ */
++#define LVTS_LK_MAGIC			0x555
+ 
++/* An LVTS node may describe up to two register banks (AP and MCU). */
++#define LVTS_MAX_BANKS			2
++
+ #define LVTS_PERIOD_UNIT			0
+ #define LVTS_GROUP_INTERVAL			0
+ #define LVTS_FILTER_INTERVAL		0
+@@ -107,6 +128,7 @@
+ #define LVTS_MAX_CAL_OFFSETS		3
+ #define LVTS_NUM_CAL_OFFSETS_MT7988	3
+ #define LVTS_NUM_CAL_OFFSETS_MT8196	2
++#define LVTS_NUM_CAL_OFFSETS_MT6855	2
+ 
+ static int golden_temp = LVTS_GOLDEN_TEMP_DEFAULT;
+ static int golden_temp_offset;
+@@ -126,6 +148,7 @@
+ 	struct lvts_sensor_data lvts_sensor[LVTS_SENSOR_MAX];
+ 	u8 valid_sensor_mask;
+ 	int offset;
++	u8 bank;
+ 	enum lvts_msr_mode mode;
+ };
+ 
+@@ -159,7 +182,9 @@
+ 	int temp_offset;
+ 	int gt_calib_bit_offset;
+ 	unsigned int def_calibration;
++	int def_golden_temp;
+ 	u16 msr_offset;
++	bool lk_init_check;
+ };
+ 
+ struct lvts_sensor {
+@@ -181,6 +206,7 @@
+ 	void __iomem *base;
+ 	int low_thresh;
+ 	int high_thresh;
++	bool lk_init;
+ };
+ 
+ struct lvts_domain {
+@@ -188,9 +214,11 @@
+ 	struct reset_control *reset;
+ 	struct clk *clk;
+ 	int num_lvts_ctrl;
+-	void __iomem *base;
++	void __iomem *base[LVTS_MAX_BANKS];
++	int num_banks;
+ 	size_t calib_len;
+ 	u8 *calib;
++	bool lk_init;
+ #ifdef CONFIG_DEBUG_FS
+ 	struct dentry *dom_dentry;
+ #endif
+@@ -577,6 +605,14 @@
+ 	 */
+ 	for (i = 0; i < ARRAY_SIZE(masks); i++) {
+ 
++		/*
++		 * Controllers may expose less than four sensors (MT6855
++		 * has 2, 3 and 4 sensor variants).  Never report a
++		 * violation for a sensor that was not registered.
++		 */
++		if (!(lvts_ctrl->valid_sensor_mask & BIT(i)))
++			continue;
++
+ 		if (!(value & masks[i]))
+ 			continue;
+ 
+@@ -835,11 +871,22 @@
+ {
+ 	const struct lvts_data *lvts_data = lvts_ctrl->lvts_data;
+ 	int i, ret;
+-	u32 gt;
++	u32 gt = 0;
+ 
+-	/* A zero value for gt means that device has invalid efuse data */
+-	gt = (((u32 *)efuse_calibration)[0] >> lvts_data->gt_calib_bit_offset) & 0xff;
++	/*
++	 * A zero value for gt means that the device has invalid efuse
++	 * data (or that no efuse data could be read at all).  In that
++	 * case fall back to the per-SoC default calibration instead of
++	 * refusing to probe: the resulting temperatures are the same
++	 * ones the vendor driver reports for an uncalibrated sample.
++	 */
++	if (efuse_calibration && calib_len >= sizeof(u32))
++		gt = (((u32 *)efuse_calibration)[0] >>
++		      lvts_data->gt_calib_bit_offset) & 0xff;
+ 
++	if (!gt && lvts_data->def_calibration)
++		dev_warn(dev, "invalid efuse calibration, using defaults\n");
++
+ 	lvts_for_each_valid_sensor(i, lvts_ctrl_data) {
+ 		const struct lvts_sensor_data *sensor =
+ 					&lvts_ctrl_data->lvts_sensor[i];
+@@ -849,10 +896,7 @@
+ 						     calib_len,
+ 						     lvts_data->num_cal_offsets,
+ 						     &calib);
+-		if (ret)
+-			return ret;
+-
+-		if (gt) {
++		if (!ret && gt) {
+ 			lvts_ctrl->calibration[i] = calib;
+ 			if (lvts_ctrl->lvts_data->msr_offset)
+ 				lvts_ctrl->calibration[i] += lvts_ctrl->lvts_data->msr_offset;
+@@ -860,7 +904,7 @@
+ 			lvts_ctrl->calibration[i] = lvts_ctrl->lvts_data->def_calibration;
+ 		} else {
+ 			dev_err(dev, "efuse contains invalid calibration data and no default given.\n");
+-			return -ENODATA;
++			return ret ? ret : -ENODATA;
+ 		}
+ 	}
+ 
+@@ -880,6 +924,7 @@
+ 	struct nvmem_cell *cell;
+ 	struct property *prop;
+ 	const char *cell_name;
++	bool incomplete = false;
+ 
+ 	of_property_for_each_string(np, "nvmem-cell-names", prop, cell_name) {
+ 		size_t len;
+@@ -887,8 +932,18 @@
+ 
+ 		cell = of_nvmem_cell_get(np, cell_name);
+ 		if (IS_ERR(cell)) {
+-			dev_err(dev, "Failed to get cell '%s'\n", cell_name);
+-			return PTR_ERR(cell);
++			if (PTR_ERR(cell) == -EPROBE_DEFER)
++				return -EPROBE_DEFER;
++			/*
++			 * Don't make thermal monitoring depend on a working
++			 * efuse provider: the driver will use its default
++			 * calibration, which is what the hardware does for
++			 * uncalibrated samples.
++			 */
++			dev_warn(dev, "Failed to get cell '%s': %ld\n",
++				 cell_name, PTR_ERR(cell));
++			incomplete = true;
++			continue;
+ 		}
+ 
+ 		efuse = nvmem_cell_read(cell, &len);
+@@ -896,8 +951,10 @@
+ 		nvmem_cell_put(cell);
+ 
+ 		if (IS_ERR(efuse)) {
+-			dev_err(dev, "Failed to read cell '%s'\n", cell_name);
+-			return PTR_ERR(efuse);
++			dev_warn(dev, "Failed to read cell '%s': %ld\n",
++				 cell_name, PTR_ERR(efuse));
++			incomplete = true;
++			continue;
+ 		}
+ 
+ 		lvts_td->calib = devm_krealloc(dev, lvts_td->calib,
+@@ -914,31 +971,78 @@
+ 		kfree(efuse);
+ 	}
+ 
++	/*
++	 * The calibration decoding assumes the cells are concatenated in
++	 * the order given by nvmem-cell-names.  A partially read stream
++	 * would shift every offset and silently produce wrong
++	 * temperatures, so drop it completely and let the default
++	 * calibration be used instead.
++	 */
++	if (incomplete && lvts_td->calib) {
++		dev_warn(dev, "incomplete efuse calibration, using defaults\n");
++		devm_kfree(dev, lvts_td->calib);
++		lvts_td->calib = NULL;
++		lvts_td->calib_len = 0;
++	}
++
+ 	return 0;
+ }
+ 
+ static int lvts_golden_temp_init(struct device *dev, u8 *calib,
++				 size_t calib_len,
+ 				 const struct lvts_data *lvts_data)
+ {
+-	u32 gt;
++	u32 gt = 0;
++	bool fake = true;
+ 
+ 	/*
+ 	 * The golden temp information is contained in the first 32-bit
+-	 * word  of efuse data at a specific bit offset.
++	 * word of efuse data at a specific bit offset.
+ 	 */
+-	gt = (((u32 *)calib)[0] >> lvts_data->gt_calib_bit_offset) & 0xff;
++	if (calib && calib_len >= sizeof(u32)) {
++		gt = (((u32 *)calib)[0] >> lvts_data->gt_calib_bit_offset) & 0xff;
++		fake = !(gt && gt < LVTS_GOLDEN_TEMP_MAX);
++	}
+ 
+-	/* A zero value for gt means that device has invalid efuse data */
+-	if (gt && gt < LVTS_GOLDEN_TEMP_MAX)
++	/*
++	 * A zero value for gt means that the device has invalid efuse
++	 * data.  Use the SoC default golden temperature when one is
++	 * provided; otherwise keep the global default.
++	 */
++	if (!fake)
+ 		golden_temp = gt;
++	else if (lvts_data->def_golden_temp)
++		golden_temp = lvts_data->def_golden_temp;
+ 
+ 	golden_temp_offset = golden_temp * 500 + lvts_data->temp_offset;
+ 
+-	dev_info(dev, "%sgolden temp=%d\n", gt ? "" : "fake ", golden_temp);
++	dev_info(dev, "%sgolden temp=%d\n", fake ? "fake " : "", golden_temp);
+ 
+ 	return 0;
+ }
+ 
++/*
++ * Detect whether the bootloader (LK) already brought LVTS up.  LK
++ * initialises and calibrates every controller and arms the 113.5 C
++ * hardware protection trip, then leaves LVTS_LK_MAGIC in SPARE0.  If
++ * that marker is found the driver must keep its hands off the
++ * controller: resetting or re-programming it would drop the hardware
++ * protection and could make the SoC cook before software trips react.
++ */
++static bool lvts_lk_init_check(struct lvts_domain *lvts_td)
++{
++	int i;
++
++	for (i = 0; i < lvts_td->num_lvts_ctrl; i++) {
++		u32 value = readl(LVTS_SPARE0(lvts_td->lvts_ctrl[i].base));
++
++		if ((value & GENMASK(11, 0)) != LVTS_LK_MAGIC)
++			return false;
++	}
++
++	return true;
++}
++
+ static int lvts_ctrl_init(struct device *dev, struct lvts_domain *lvts_td,
+ 					const struct lvts_data *lvts_data)
+ {
+@@ -946,43 +1050,73 @@
+ 	struct lvts_ctrl *lvts_ctrl;
+ 	int i, ret;
+ 
++	lvts_ctrl = devm_kzalloc(dev, size, GFP_KERNEL);
++	if (!lvts_ctrl)
++		return -ENOMEM;
++
++	lvts_td->lvts_ctrl = lvts_ctrl;
++	lvts_td->num_lvts_ctrl = lvts_data->num_lvts_ctrl;
++
++	for (i = 0; i < lvts_data->num_lvts_ctrl; i++) {
++		u8 bank = lvts_data->lvts_ctrl[i].bank;
++
++		if (bank >= lvts_td->num_banks) {
++			dev_err(dev, "invalid bank %u for controller %d\n",
++				bank, i);
++			return -EINVAL;
++		}
++
++		lvts_ctrl[i].base = lvts_td->base[bank] +
++				    lvts_data->lvts_ctrl[i].offset;
++		lvts_ctrl[i].lvts_data = lvts_data;
++	}
++
+ 	/*
+-	 * Create the calibration bytes stream from efuse data
++	 * This must happen before any register is written.  Only the SoCs
++	 * known to be booted by the MediaTek boot chain (i.e. MT6855 for
++	 * now) carry the 0x555 hand-off marker; on mainline-booted SoCs
++	 * SPARE0 is undefined and must not be interpreted.
+ 	 */
++	if (lvts_data->lk_init_check)
++		lvts_td->lk_init = lvts_lk_init_check(lvts_td);
++
++	/*
++	 * Create the calibration bytes stream from efuse data.  It is
++	 * needed for the golden temperature even when LK programmed the
++	 * sensors itself, but a broken efuse provider only degrades to
++	 * the default calibration.
++	 */
+ 	ret = lvts_calibration_read(dev, lvts_td, lvts_data);
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = lvts_golden_temp_init(dev, lvts_td->calib, lvts_data);
++	ret = lvts_golden_temp_init(dev, lvts_td->calib,
++				    lvts_td->calib_len, lvts_data);
+ 	if (ret)
+ 		return ret;
+ 
+-	lvts_ctrl = devm_kzalloc(dev, size, GFP_KERNEL);
+-	if (!lvts_ctrl)
+-		return -ENOMEM;
+-
+ 	for (i = 0; i < lvts_data->num_lvts_ctrl; i++) {
+ 
+-		lvts_ctrl[i].base = lvts_td->base + lvts_data->lvts_ctrl[i].offset;
+-		lvts_ctrl[i].lvts_data = lvts_data;
+-
+ 		ret = lvts_sensor_init(dev, &lvts_ctrl[i],
+ 				       &lvts_data->lvts_ctrl[i]);
+ 		if (ret)
+ 			return ret;
+ 
+-		ret = lvts_calibration_init(dev, &lvts_ctrl[i],
+-					    &lvts_data->lvts_ctrl[i],
+-					    lvts_td->calib,
+-					    lvts_td->calib_len);
+-		if (ret)
+-			return ret;
++		if (!lvts_td->lk_init) {
++			ret = lvts_calibration_init(dev, &lvts_ctrl[i],
++						    &lvts_data->lvts_ctrl[i],
++						    lvts_td->calib,
++						    lvts_td->calib_len);
++			if (ret)
++				return ret;
++		}
+ 
+ 		/*
+ 		 * The mode the ctrl will use to read the temperature
+ 		 * (filtered or immediate)
+ 		 */
+ 		lvts_ctrl[i].mode = lvts_data->lvts_ctrl[i].mode;
++		lvts_ctrl[i].lk_init = lvts_td->lk_init;
+ 
+ 		lvts_ctrl[i].low_thresh = INT_MIN;
+ 		lvts_ctrl[i].high_thresh = INT_MIN;
+@@ -991,10 +1125,10 @@
+ 	/*
+ 	 * We no longer need the efuse bytes stream, let's free it
+ 	 */
+-	devm_kfree(dev, lvts_td->calib);
+-
+-	lvts_td->lvts_ctrl = lvts_ctrl;
+-	lvts_td->num_lvts_ctrl = lvts_data->num_lvts_ctrl;
++	if (lvts_td->calib)
++		devm_kfree(dev, lvts_td->calib);
++	lvts_td->calib = NULL;
++	lvts_td->calib_len = 0;
+ 
+ 	return 0;
+ }
+@@ -1033,6 +1167,7 @@
+  */
+ static void lvts_write_config(struct lvts_ctrl *lvts_ctrl, const u32 *cmds, int nr_cmds)
+ {
++	u32 value;
+ 	int i;
+ 
+ 	/*
+@@ -1041,6 +1176,17 @@
+ 	for (i = 0; i < nr_cmds; i++) {
+ 		writel(cmds[i], LVTS_CONFIG(lvts_ctrl->base));
+ 		usleep_range(2, 4);
++
++		/*
++		 * An indirect device access can take a few tens of
++		 * microseconds.  Wait for it to complete before sending
++		 * the next command instead of relying on the fixed delay
++		 * alone; a timeout is harmless on controllers that do not
++		 * implement the status bit.
++		 */
++		readl_poll_timeout(LVTS_CONFIG(lvts_ctrl->base), value,
++				   !(value & LVTS_CONFIG_ACCESS_START),
++				   2, 200);
+ 	}
+ }
+ 
+@@ -1336,6 +1482,15 @@
+ 		 */
+ 		sensor_map |= sensor_bitmap[i];
+ 	}
++
++	/*
++	 * When the bootloader already runs the controller, leave its
++	 * sensor enable map alone.  It enabled the sensors it calibrated
++	 * and disables/re-enables here could race with the hardware
++	 * protection logic.
++	 */
++	if (lvts_ctrl->lk_init)
++		return 0;
+ 
+ 	/*
+ 	 * The initialization of the thermal zones give us
+@@ -1379,7 +1534,27 @@
+ 	ret = lvts_ctrl_init(dev, lvts_td, lvts_data);
+ 	if (ret)
+ 		return ret;
++
++	if (lvts_td->lk_init) {
++		/*
++		 * LK already enabled, calibrated and protected the
++		 * controller.  Only register the thermal zones: the
++		 * PROT* registers (113.5 C hardware reboot) must stay
++		 * untouched.  lvts_set_trips() will still program the
++		 * MONINT/OFFSET* interrupt thresholds for the software
++		 * trips.
++		 */
++		dev_info(dev, "LVTS initialised by bootloader, preserving hardware configuration\n");
+ 
++		for (i = 0; i < lvts_td->num_lvts_ctrl; i++) {
++			ret = lvts_ctrl_start(dev, &lvts_td->lvts_ctrl[i]);
++			if (ret)
++				return ret;
++		}
++
++		return lvts_debugfs_init(dev, lvts_td);
++	}
++
+ 	ret = lvts_domain_reset(dev, lvts_td->reset);
+ 	if (ret) {
+ 		dev_dbg(dev, "Failed to reset domain");
+@@ -1447,8 +1622,7 @@
+ 	const struct lvts_data *lvts_data;
+ 	struct lvts_domain *lvts_td;
+ 	struct device *dev = &pdev->dev;
+-	struct resource *res;
+-	int irq, ret;
++	int i, irq, ret;
+ 
+ 	lvts_td = devm_kzalloc_obj(dev, *lvts_td);
+ 	if (!lvts_td)
+@@ -1462,13 +1636,26 @@
+ 	if (IS_ERR(lvts_td->clk))
+ 		return dev_err_probe(dev, PTR_ERR(lvts_td->clk), "Failed to retrieve clock\n");
+ 
+-	res = platform_get_mem_or_io(pdev, 0);
+-	if (!res)
++	/*
++	 * MT6855 describes both the AP and the MCU register bank in a
++	 * single node; every other supported SoC has a single reg entry.
++	 */
++	for (i = 0; i < LVTS_MAX_BANKS; i++) {
++		struct resource *res = platform_get_mem_or_io(pdev, i);
++
++		if (!res)
++			break;
++
++		lvts_td->base[i] = devm_ioremap_resource(dev, res);
++		if (IS_ERR(lvts_td->base[i]))
++			return dev_err_probe(dev, PTR_ERR(lvts_td->base[i]),
++					     "Failed to map io resource %d\n", i);
++	}
++
++	if (!i)
+ 		return dev_err_probe(dev, (-ENXIO), "No IO resource\n");
+ 
+-	lvts_td->base = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
+-	if (IS_ERR(lvts_td->base))
+-		return dev_err_probe(dev, PTR_ERR(lvts_td->base), "Failed to map io resource\n");
++	lvts_td->num_banks = i;
+ 
+ 	/*
+ 	 * Depending on the SoC+Firmware combination, the LVTS hardware may be
+@@ -1487,10 +1674,6 @@
+ 	if (IS_ERR(lvts_td->reset))
+ 		return dev_err_probe(dev, PTR_ERR(lvts_td->reset), "Failed to get reset control\n");
+ 
+-	irq = platform_get_irq(pdev, 0);
+-	if (irq < 0)
+-		return irq;
+-
+ 	golden_temp_offset = lvts_data->temp_offset;
+ 
+ 	ret = lvts_domain_init(dev, lvts_td, lvts_data);
+@@ -1499,12 +1682,19 @@
+ 
+ 	/*
+ 	 * At this point the LVTS is initialized and enabled. We can
+-	 * safely enable the interrupt.
++	 * safely enable the interrupts.  MT6855 has one interrupt per
++	 * register bank; the handler walks every controller.
+ 	 */
+-	ret = devm_request_threaded_irq(dev, irq, NULL, lvts_irq_handler,
+-					IRQF_ONESHOT, dev_name(dev), lvts_td);
+-	if (ret)
+-		return ret;
++	for (i = 0; i < lvts_td->num_banks; i++) {
++		irq = platform_get_irq(pdev, i);
++		if (irq < 0)
++			return dev_err_probe(dev, irq, "Failed to get irq %d\n", i);
++
++		ret = devm_request_threaded_irq(dev, irq, NULL, lvts_irq_handler,
++						IRQF_ONESHOT, dev_name(dev), lvts_td);
++		if (ret)
++			return ret;
++	}
+ 
+ 	platform_set_drvdata(pdev, lvts_td);
+ 
+@@ -1518,8 +1708,16 @@
+ 
+ 	lvts_td = platform_get_drvdata(pdev);
+ 
+-	for (i = 0; i < lvts_td->num_lvts_ctrl; i++)
++	for (i = 0; i < lvts_td->num_lvts_ctrl; i++) {
++		/*
++		 * Never gate a controller that the bootloader started: it
++		 * still performs the hardware thermal protection.
++		 */
++		if (lvts_td->lvts_ctrl[i].lk_init)
++			continue;
++
+ 		lvts_ctrl_set_enable(&lvts_td->lvts_ctrl[i], false);
++	}
+ }
+ 
+ static const struct lvts_ctrl_data mt7987_lvts_ap_data_ctrl[] = {
+@@ -1575,6 +1773,14 @@
+ 	lvts_td = dev_get_drvdata(dev);
+ 
+ 	for (i = 0; i < lvts_td->num_lvts_ctrl; i++) {
++		/*
++		 * A controller started by LK must stay enabled across
++		 * suspend: it also carries the hardware thermal
++		 * protection.
++		 */
++		if (lvts_td->lvts_ctrl[i].lk_init)
++			continue;
++
+ 		lvts_ctrl_monitor_enable(dev, &lvts_td->lvts_ctrl[i], false);
+ 		usleep_range(100, 200);
+ 		lvts_ctrl_set_enable(&lvts_td->lvts_ctrl[i], false);
+@@ -1597,6 +1803,9 @@
+ 		return ret;
+ 
+ 	for (i = 0; i < lvts_td->num_lvts_ctrl; i++) {
++		if (lvts_td->lvts_ctrl[i].lk_init)
++			continue;
++
+ 		lvts_ctrl_set_enable(&lvts_td->lvts_ctrl[i], true);
+ 		usleep_range(100, 200);
+ 		lvts_ctrl_monitor_enable(dev, &lvts_td->lvts_ctrl[i], true);
+@@ -1628,6 +1837,24 @@
+ 	0xC1030300, 0xC1030420, 0xC1030500, 0xC10307A6, 0xC1030CFC,
+ 	0xC1030A8C, 0xC103098D, 0xC10308F1, 0xC1030B04, 0xC1030E01,
+ 	0xC10306B8
++};
++
++/*
++ * MT6855 device initialisation, verbatim from the vendor driver
++ * (soc_temp_lvts.c:1604-1620, device_enable_and_init_v5) plus the
++ * automatic RC calibration enable (0xC1030E01) and the "device low
++ * power single mode" write (0xC10306B8) that the vendor performs in
++ * init_controller_v4().
++ *
++ * The vendor MT6855 data uses the manual RCK path (feature_bitmap 0),
++ * which the mainline driver does not implement; enabling auto-RCK lets
++ * the hardware normalise the efuse count_r values by itself, exactly
++ * like the MT6833 (same LVTS v4/v5 register generation) does.
++ */
++static const u32 mt6855_init_cmds[] = {
++	0xC1030300, 0xC1030420, 0xC1030500, 0xC10307A6,
++	0xC1030CFC, 0xC1030A8C, 0xC103098D, 0xC10308F1,
++	0xC10306B8, 0xC1030E01,
+ };
+ 
+ /*
+@@ -1920,6 +2147,121 @@
+ 		VALID_SENSOR_MAP(1, 1, 0, 0),
+ 		.offset = 0x300,
+ 	}
++};
++
++/*
++ * MT6855 (Dimensity 6020/7025) has six LVTS controllers split over two
++ * register banks:
++ *
++ *   reg[0] = 0x10315000 "AP domain"  -> TS4 (gpu), TS5 (soc), TS6 (md)
++ *   reg[1] = 0x10316000 "MCU domain" -> TS1 (cpu_big), TS2/TS3 (little)
++ *
++ * The sensor order, valid sensor masks, controller offsets and efuse
++ * calibration layout are copied verbatim from the vendor driver
++ * (soc_temp_lvts.c:3919-4117, mt6855_efuse_to_cal_data() and
++ * mt6855_tc_settings[]).
++ *
++ * Each efuse count_r value is 16 bits (two bytes), hence
++ * num_cal_offsets == 2.  The offsets below are byte offsets into the
++ * stream produced by concatenating nvmem cell "e_data1" (0x1d0/0x10)
++ * followed by "e_data2" (0x2f8/0x50); the first byte of each pair is
++ * the little-endian LSB, matching lvts_decode_sensor_calibration().
++ * Verified against the live /chosen/atag,devinfo efuse dump: word 0 is
++ * 0x3c000000 (golden temp 60 C), word 1 holds 0x89d5/0x89f6 count_r.
++ */
++static const struct lvts_ctrl_data mt6855_lvts_data_ctrl[] = {
++	/* AP domain */
++	{
++		.lvts_sensor = {
++			{ .dt_id = MT6855_TS4_0,
++			  .cal_offsets = { 0x1e, 0x1f } },
++			{ .dt_id = MT6855_TS4_1,
++			  .cal_offsets = { 0x1c, 0x1d } },
++		},
++		VALID_SENSOR_MAP(1, 1, 0, 0),
++		.offset = 0x0,
++		.bank = 0,
++		.mode = LVTS_MSR_FILTERED_MODE,
++	},
++	{
++		.lvts_sensor = {
++			{ .dt_id = MT6855_TS5_0,
++			  .cal_offsets = { 0x22, 0x23 } },
++			{ .dt_id = MT6855_TS5_1,
++			  .cal_offsets = { 0x20, 0x21 } },
++			{ .dt_id = MT6855_TS5_2,
++			  .cal_offsets = { 0x26, 0x27 } },
++			{ .dt_id = MT6855_TS5_3,
++			  .cal_offsets = { 0x24, 0x25 } },
++		},
++		VALID_SENSOR_MAP(1, 1, 1, 1),
++		.offset = 0x100,
++		.bank = 0,
++		.mode = LVTS_MSR_FILTERED_MODE,
++	},
++	{
++		.lvts_sensor = {
++			{ .dt_id = MT6855_TS6_0,
++			  .cal_offsets = { 0x2a, 0x2b } },
++			{ .dt_id = MT6855_TS6_1,
++			  .cal_offsets = { 0x28, 0x29 } },
++			{ .dt_id = MT6855_TS6_2,
++			  .cal_offsets = { 0x2e, 0x2f } },
++		},
++		VALID_SENSOR_MAP(1, 1, 1, 0),
++		.offset = 0x200,
++		.bank = 0,
++		.mode = LVTS_MSR_FILTERED_MODE,
++	},
++	/* MCU domain */
++	{
++		.lvts_sensor = {
++			{ .dt_id = MT6855_TS1_0,
++			  .cal_offsets = { 0x06, 0x07 } },
++			{ .dt_id = MT6855_TS1_1,
++			  .cal_offsets = { 0x04, 0x05 } },
++			{ .dt_id = MT6855_TS1_2,
++			  .cal_offsets = { 0x0a, 0x0b } },
++			{ .dt_id = MT6855_TS1_3,
++			  .cal_offsets = { 0x08, 0x09 } },
++		},
++		VALID_SENSOR_MAP(1, 1, 1, 1),
++		.offset = 0x0,
++		.bank = 1,
++		.mode = LVTS_MSR_FILTERED_MODE,
++	},
++	{
++		.lvts_sensor = {
++			{ .dt_id = MT6855_TS2_0,
++			  .cal_offsets = { 0x0e, 0x0f } },
++			{ .dt_id = MT6855_TS2_1,
++			  .cal_offsets = { 0x0c, 0x0d } },
++			{ .dt_id = MT6855_TS2_2,
++			  .cal_offsets = { 0x12, 0x13 } },
++			{ .dt_id = MT6855_TS2_3,
++			  .cal_offsets = { 0x10, 0x11 } },
++		},
++		VALID_SENSOR_MAP(1, 1, 1, 1),
++		.offset = 0x100,
++		.bank = 1,
++		.mode = LVTS_MSR_FILTERED_MODE,
++	},
++	{
++		.lvts_sensor = {
++			{ .dt_id = MT6855_TS3_0,
++			  .cal_offsets = { 0x16, 0x17 } },
++			{ .dt_id = MT6855_TS3_1,
++			  .cal_offsets = { 0x14, 0x15 } },
++			{ .dt_id = MT6855_TS3_2,
++			  .cal_offsets = { 0x1a, 0x1b } },
++			{ .dt_id = MT6855_TS3_3,
++			  .cal_offsets = { 0x18, 0x19 } },
++		},
++		VALID_SENSOR_MAP(1, 1, 1, 1),
++		.offset = 0x200,
++		.bank = 1,
++		.mode = LVTS_MSR_FILTERED_MODE,
++	},
+ };
+ 
+ static const struct lvts_ctrl_data mt8196_lvts_mcu_data_ctrl[] = {
+@@ -2157,7 +2499,24 @@
+ 	.gt_calib_bit_offset = 24,
+ 	.def_calibration = 35000,
+ 	.num_cal_offsets = LVTS_NUM_CAL_OFFSETS_MT7988,
++	.ops = &lvts_platform_ops_mt7988,
++};
++
++static const struct lvts_data mt6855_lvts_data = {
++	.lvts_ctrl	= mt6855_lvts_data_ctrl,
++	.conn_cmd	= mt7988_conn_cmds,
++	.init_cmd	= mt6855_init_cmds,
++	.num_lvts_ctrl	= ARRAY_SIZE(mt6855_lvts_data_ctrl),
++	.num_conn_cmd	= ARRAY_SIZE(mt7988_conn_cmds),
++	.num_init_cmd	= ARRAY_SIZE(mt6855_init_cmds),
++	.temp_factor	= LVTS_COEFF_A_MT8195,
++	.temp_offset	= LVTS_COEFF_B_MT8195,
++	.gt_calib_bit_offset = 24,
++	.def_calibration = 35000,
++	.def_golden_temp = 60,
++	.num_cal_offsets = LVTS_NUM_CAL_OFFSETS_MT6855,
+ 	.ops = &lvts_platform_ops_mt7988,
++	.lk_init_check = true,
+ };
+ 
+ static const struct lvts_data mt8196_lvts_mcu_data = {
+@@ -2192,6 +2551,7 @@
+ 	{ .compatible = "mediatek,mt8188-lvts-ap", .data = &mt8188_lvts_ap_data },
+ 	{ .compatible = "mediatek,mt8192-lvts-mcu", .data = &mt8192_lvts_mcu_data },
+ 	{ .compatible = "mediatek,mt8192-lvts-ap", .data = &mt8192_lvts_ap_data },
++	{ .compatible = "mediatek,mt6855-lvts", .data = &mt6855_lvts_data },
+ 	{ .compatible = "mediatek,mt8195-lvts-mcu", .data = &mt8195_lvts_mcu_data },
+ 	{ .compatible = "mediatek,mt8195-lvts-ap", .data = &mt8195_lvts_ap_data },
+ 	{ .compatible = "mediatek,mt8196-lvts-mcu", .data = &mt8196_lvts_mcu_data },
+--- a/include/dt-bindings/thermal/mediatek,lvts-thermal.h
++++ b/include/dt-bindings/thermal/mediatek,lvts-thermal.h
+@@ -7,6 +7,34 @@
+ #ifndef __MEDIATEK_LVTS_DT_H
+ #define __MEDIATEK_LVTS_DT_H
+ 
++/*
++ * MT6855 has 21 hardware sensors spread over six controllers.  The
++ * vendor thermal zones reserve sensor id 0 for the "soc_max" aggregate
++ * zone, which has no hardware sensor behind it, so the hardware
++ * sensors are addressed with ids 1..21 (hardware index + 1).
++ */
++#define MT6855_TS1_0		1
++#define MT6855_TS1_1		2
++#define MT6855_TS1_2		3
++#define MT6855_TS1_3		4
++#define MT6855_TS2_0		5
++#define MT6855_TS2_1		6
++#define MT6855_TS2_2		7
++#define MT6855_TS2_3		8
++#define MT6855_TS3_0		9
++#define MT6855_TS3_1		10
++#define MT6855_TS3_2		11
++#define MT6855_TS3_3		12
++#define MT6855_TS4_0		13
++#define MT6855_TS4_1		14
++#define MT6855_TS5_0		15
++#define MT6855_TS5_1		16
++#define MT6855_TS5_2		17
++#define MT6855_TS5_3		18
++#define MT6855_TS6_0		19
++#define MT6855_TS6_1		20
++#define MT6855_TS6_2		21
++
+ #define MT7987_CPU		0
+ #define MT7987_ETH2P5G		1
+ 

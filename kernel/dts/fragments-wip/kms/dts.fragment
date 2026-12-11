@@ -1,0 +1,263 @@
+/*
+ * MT6855 (beryl) KMS/DRM device-tree fragment -- mmsys side
+ * ========================================================
+ *
+ * Merge this text into the pristine base DTS
+ * (kernel/dts/stock_mt6855_beryl_simplefb.dts, path B of the dtb pipeline),
+ * not into the live tree and not into the dtbo_a overlay: the
+ * `/delete-property/` directives below only work in the source merge (see
+ * scripts/dtb/README.md, "Fragment format").  LK re-applies the stock dtbo_a on
+ * top of the resulting vendor_boot DTB; the stock display fragment@8
+ * (dispsys_config) only sets pinctrl/status, so the deletions survive, and
+ * fragment@9 adds the dsi0 panel nodes/port 0 endpoint.
+ *
+ * The DSI node (dsi@14017000) and the panel are owned by the dsi-panel
+ * agent.  This fragment only touches the DSI *encoder* side that the KMS
+ * agent owns: its engine/digital clocks and a private graph input endpoint.
+ *
+ * The stock dtbo_a fragment@9 already adds dsi0/ports/port/endpoint (port 0)
+ * wired to panel1, and mainline mtk_dsi_host_attach() uses that port-0
+ * endpoint (port 1 absent → fallback, mtk_dsi.c:1008-1020).  This fragment
+ * therefore adds a dedicated dsi0 port@2 endpoint for RDMA0 to point at; it
+ * never touches port 0/port 1.  The DSI agent must provide:
+ *   - dsi0 compatible "mediatek,mt6855-dsi"      (already in the base DT)
+ *   - the panel child node compatible "xiaomi,o17-38-0c-0a" (the stock
+ *     vendor compatible string is not matched by any mainline driver)
+ *   - panel.port/endpoint.remote-endpoint pointing at the dsi0 port-0
+ *     endpoint (already done by stock dtbo fragment@9; do not rewire it)
+ *
+ * Dependency stubs for this bring-up (see REPORT.md for the full matrix):
+ *   - no GCE/CMDQ        -> mbox/gce properties removed from the mmsys node
+ *   - no MT6855 IOMMU    -> iommus removed; CMA/DMA-contiguous buffers are
+ *                           used and the display engines read physical
+ *                           addresses (LK leaves the DSI stream / SMI path
+ *                           running for the simplefb)
+ *   - no MT6855 scpsys   -> power-domains removed (pd_ignore_unused, LK left
+ *                           the DISP power domain on)
+ *   - no MT6855 clk      -> fixed-clock stubs below, one per gate actually
+ *                           requested by the mainline drivers.  Rates are
+ *                           nominal DISP0_DVFS level 2 (435 MHz, see the live
+ *                           opp-table-disp0); the real gates are already on
+ *                           thanks to LK + clk_ignore_unused and are not
+ *                           modelled, so the rate is not programmed into HW.
+ */
+
+/* ------------------------------------------------------------------ clocks */
+&{/} {
+	/*
+	 * Keep the names equal to the vendor clock-gate names so the mapping to
+	 * mt6855-clk.h is obvious:
+	 *   mm_disp_ovl0  = CLK_MM_DISP_OVL0   (vendor dt-bindings id 1)
+	 *   mm_disp_rdma0 = CLK_MM_DISP_RDMA0  (id 9)
+	 *   mm_disp_dsi0  = CLK_MM_DISP_DSI0   (id 28)
+	 *   mm_dsi        = CLK_MM_DSI         (id 45)
+	 * All are children of "disp0_ck" (vendor clk-mt6855-mmsys.c:70-110).
+	 * 1080x2400@60 needs a 367.7 MHz pixel clock; 435 MHz is the next
+	 * vendor DVFS step (opp-table-disp0 opp-2).
+	 */
+	mm_disp_ovl0_clk: clock-mm-disp-ovl0 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <435000000>;
+		clock-output-names = "mm_disp_ovl0";
+	};
+
+	mm_disp_rdma0_clk: clock-mm-disp-rdma0 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <435000000>;
+		clock-output-names = "mm_disp_rdma0";
+	};
+
+	mm_disp_dsi0_clk: clock-mm-disp-dsi0 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <435000000>;
+		clock-output-names = "mm_disp_dsi0";
+	};
+
+	mm_dsi_clk: clock-mm-dsi {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <435000000>;
+		clock-output-names = "mm_dsi";
+	};
+};
+
+/* ------------------------------------------------------------------- mmsys */
+&dispsys_config {
+	/* scpsys (mediatek,mt6855-scpsys) has no mainline driver yet */
+	/delete-property/ power-domains;
+
+	/* no MT6855 disp-iommu driver: buffer addresses are physical */
+	/delete-property/ iommus;
+
+	/*
+	 * No MT6855 clock driver: the vendor clock ids point at the
+	 * dispsys_config_clk syscon, which never registers.  mtk-mmsys does not
+	 * use clocks at all, and the per-consumer stubs are below, so drop the
+	 * property (it also creates an fw_devlink supplier edge to the unbound
+	 * syscon device).
+	 */
+	/delete-property/ clocks;
+	/delete-property/ clock-num;
+
+	/*
+	 * fw_devlink treats *-supply / interconnects as supplier edges.  The
+	 * DVFSRC and its vcore regulator have no mainline drivers, so
+	 * the mmsys platform device deferred forever on:
+	 *   platform 14000000.dispsys_config: deferred probe pending:
+	 *     platform: wait for supplier /soc/dvfsrc@1c00f000/dvfsrc-vcore
+	 * None of these are used by mainline mtk-mmsys/mtk_drm; drop them.
+	 * (The "could not find phandle 196629" warning came from interconnects.)
+	 */
+	/delete-property/ mmdvfs-dvfsrc-vcore-supply;
+	/delete-property/ interconnects;
+	/delete-property/ interconnect-names;
+	/delete-property/ operating-points-v2;
+
+	/*
+	 * No MT6855 GCE driver: drop the mailbox/GCE properties so
+	 * mbox_request_channel() fails immediately instead of deferring.
+	 * mtk_crtc falls back to direct CPU register writes
+	 * (drivers/gpu/drm/mediatek/mtk_crtc.c:1133-1165).
+	 */
+	/delete-property/ mboxes;
+	/delete-property/ mediatek,mailbox-gce;
+	/delete-property/ gce-subsys;
+	/delete-property/ gce-client-names;
+	/delete-property/ gce-event-names;
+	/delete-property/ gce-events;
+
+	/*
+	 * DDP graph start.  mtk_drm_of_ddp_path_build_one() starts at
+	 * port 0 / endpoint reg 0 (CRTC_MAIN) of the mmsys node.
+	 */
+	port {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		mmsys_main: endpoint@0 {
+			reg = <0>;
+			remote-endpoint = <&ovl0_in>;
+		};
+	};
+};
+
+/*
+ * Not part of the OVL0 -> RDMA0 -> DSI0 path.  Its compatible list contains
+ * "mediatek,mt6855-disp-ovl" as a fallback, so the mainline OVL driver binds
+ * it and then defers forever on its vendor clock:
+ *   mediatek-disp-ovl 14004000.disp_ovl1_2l: deferred probe pending:
+ *     failed to get ovl clk
+ * Disable it.  The other unused blocks (rsz/tdshp/color/ccorr/aal/gamma/
+ * postmask/dither/dsc_wrap/wdma/ufbc_wdma) have no mainline of_match for
+ * their mt6855 compatibles, so they never probe and are left enabled.
+ */
+&disp_ovl1_2l {
+	status = "disabled";
+};
+
+/* --------------------------------------------------------------------- OVL0 */
+&disp_ovl0 {
+	/delete-property/ iommus;
+	/delete-property/ interconnects;
+	/delete-property/ interconnect-names;
+
+	/* devm_clk_get(dev, NULL) only, only the first clock is used */
+	clocks = <&mm_disp_ovl0_clk>;
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			ovl0_in: endpoint@0 {
+				reg = <0>;
+				remote-endpoint = <&mmsys_main>;
+			};
+		};
+
+		port@1 {
+			reg = <1>;
+			ovl0_out: endpoint@0 {
+				reg = <0>;
+				remote-endpoint = <&rdma0_in>;
+			};
+		};
+	};
+};
+
+/* -------------------------------------------------------------------- RDMA0 */
+&disp_rdma0 {
+	/delete-property/ iommus;
+	/delete-property/ interconnects;
+	/delete-property/ interconnect-names;
+
+	clocks = <&mm_disp_rdma0_clk>;
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			rdma0_in: endpoint@0 {
+				reg = <0>;
+				remote-endpoint = <&ovl0_out>;
+			};
+		};
+
+		port@1 {
+			reg = <1>;
+			rdma0_out: endpoint@0 {
+				reg = <0>;
+				remote-endpoint = <&dsi_in>;
+			};
+		};
+	};
+};
+
+/* --------------------------------------------------------------- DSI encoder */
+&dsi0 {
+	/*
+	 * engine = mm_disp_dsi0, digital = mm_dsi, hs = the D-PHY PLL clock
+	 * provided by mipi_tx_config0 (dsi-panel agent).  Only the first two
+	 * need the stubs; clock-names stays as in the live DT
+	 * ("engine", "digital", "hs").
+	 */
+	clocks = <&mm_disp_dsi0_clk>, <&mm_dsi_clk>, <&mipi_tx_config0>;
+
+	/*
+	 * DDP graph input marker.  The stock dtbo_a fragment@9 already adds
+	 * dsi0/ports/port/endpoint (port 0) wired to panel1, and mainline
+	 * mtk_dsi_host_attach() uses that port-0 endpoint (it tries port 1
+	 * first and falls back, mtk_dsi.c:1008-1020).  RDMA0 still needs an
+	 * endpoint inside dsi0 to point at, and putting it on port 2 keeps it
+	 * out of both lookups:
+	 *   - the DDP path builder asks for dsi0 port 1, which stays absent,
+	 *     so the walk terminates with DSI0 as the last component;
+	 *   - mtk_dsi asks for port 1 then port 0, and port 2 is invisible.
+	 * Do not move this endpoint to port 0 or port 1.
+	 */
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@2 {
+			reg = <2>;
+			dsi_in: endpoint {
+				remote-endpoint = <&rdma0_out>;
+			};
+		};
+	};
+};
+
+/*
+ * The mutex has no mainline clock model for MT6855: mt6855_mutex_driver_data
+ * sets .no_clk = true, so its vendor "clocks" property is simply ignored.
+ * The simple-framebuffer node and the reserved-memory "nomap" region are
+ * intentionally left untouched: simpledrm keeps owning the display until
+ * the component master binds, and the region must stay nomap.
+ */

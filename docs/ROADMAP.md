@@ -1,6 +1,7 @@
 # beryl 功能路线图（目标：postmarketOS 级别）
 
 > 当前 = mainline Linux 7.4.0-rc6 + Debian 13 + systemd，无 Android userspace。
+> **实际已验证可用/不可用见 `docs/STATUS.md`；本文件是后续计划。**
 > 配置细节见 `docs/SYSTEMD_DOCKER.md`，寄存器/地址见 `docs/PORTING_NOTES.md`。
 >
 > 状态：✅ 可用 · 🚧 有基础/部分 · ❌ 未开始 · ⬜ 只差配置/验证 · N/A 未发现
@@ -12,7 +13,10 @@
 | --- | --- | --- |
 | 启动 / systemd | ✅ | 标准 initramfs → `switch_root /sbin/init`，udev/journald/timesyncd |
 | CPU / 内存 | ✅ | 8 核、PSCI、7.3 GiB |
-| 显示（控制台） | ✅ | `simpledrm` + `fbcon`，1080×2400 |
+| cpufreq | ✅ | 两簇：A55 500 MHz–2.0 GHz，A78 500 MHz–2.2 GHz；LUT 按板级上限裁剪 |
+| 电源域 / 温度 | ✅ | scpsys 注册 DISP/MM_INFRA/MFG1/MFG2；LVTS 22 个 thermal zone |
+| 触摸 / 按键 | ✅ | FocalTech FT3519T（I2C0）；VOL-DOWN + PMIC VOL-UP/POWER |
+| 显示（控制台） | ✅ | `simpledrm` + `fbcon`，1080×2400；**无硬件背光、无 KMS** |
 | UFS / 存储 | ✅ | 108 GB ext4，在线扩容 |
 | USB CDC-ECM | ✅ | systemd 单元创建 gadget，NM 管理 `usb0` |
 | Wi-Fi STA | ✅ | MT6631，NetworkManager + wpa_supplicant(nl80211)，2.4/5 GHz |
@@ -23,15 +27,26 @@
 
 ## 关于“亮屏和 2D”
 
-屏幕已经点亮（simpledrm/fbcon），fbdev 软件绘制就是 2D。要跑 Wayland/Phosh 还缺：
-**背光 → KMS/DRM（mediatek-drm + DSI + panel）→ 触摸**。GPU（PowerVR BXM-8-256，
-`drm/imagination`）是体验优化，不是亮屏前提。
+屏幕已经点亮（simpledrm/fbcon），触摸也已工作；fbdev 软件绘制就是 2D。
+要跑 Wayland/Phosh 还缺 **硬件背光 + KMS/DRM（mediatek-drm + DSI + panel）**。
+
+显示卡在一个硬件/驱动栈根因：面板是 Samsung S6E8FC3X01，LK 初始化 DSI 时
+保持 **DSC** 开启且从不关闭；主线 `mtk_dsi` 没有 DSC 支持。在 LK 的 live
+stream 上重配 DSI PHY 或重新初始化 panel 会整机硬挂（USB/Wi-Fi 全断），
+仅注册 panel/背光驱动也拿不到可用的 DCS 命令通道。因此当前保留 `simpledrm`，
+“关屏”用软件黑屏（`beryl-screen off`），亮度不可调。详见 `docs/STATUS.md` §4
+和 `kernel/patches/wip/README.md`。
+
+GPU（PowerVR BXM-8-256，`drm/imagination`）是体验优化，不是亮屏前提。GPU 当前
+卡在未发布的 `rogue_35.3.408.101_v1.fw`；2026-12 Mesa 已合入 device info，备选是
+移植公开的 vendor DDK 25.1（见 `GPU_ORBITAL_FEASIBILITY.md` §1.8）。
 
 ## 根阻塞：时钟 / 电源域 / pinctrl
 
-MT6855 的 `clk`、`scpsys`、`pinctrl` 都没有主线驱动。现在靠 LK 开时钟 +
+MT6855 的 `clk` 没有主线驱动；`scpsys` 和 `pinctrl` 已有**最小工作移植**
+（只覆盖触摸、按键、cpufreq、DISP/MFG 等当前用到的部分）。时钟仍靠 LK 初始化 +
 `clk_ignore_unused` + 原厂 DTB 运行，所以 UFS/USB/WiFi 这类 LK 已点好的路径能工作；
-显示、GPU、音频、摄像头、cpufreq、传感器都需要内核自己开关时钟/电源域。
+显示、GPU、音频、摄像头和完整 DVFS 仍需内核自己开关时钟/电源域。
 
 downstream 代码约 6000 行（`clk-mt6855.c` 2060 行含 5 个 PLL，gate 合计 ~386 个，
 `mt6855-clk.h` 576 行约 400 个 ID；scpsys 363 行、pinctrl 1360 行）。大部分是表，
@@ -56,26 +71,26 @@ UFS/DRAM/PMIC/CONNSYS 的 gate 关错会死机；WiFi 初始化会直接写 SPMI
 | --- | --- | --- | --- | --- |
 | CPU | ✅ | — | — | — |
 | 时钟树（topckgen/infracfg/pericfg/vlp） | ❌ | 移植 `clk-mt6855`；根前置 | 高 | **P1** |
-| 电源域（MFG/DISP/ISP/CAM/VCODEC） | ❌ | 移植 `mt6855-scpsys` | 高 | **P1** |
-| Pinctrl + EINT（206 GPIO/226 EINT） | ❌ | 移植 `pinctrl-mt6855` | 高 | **P1** |
+| 电源域（MFG/DISP/ISP/CAM/VCODEC） | 🚧 | 已注册 DISP/MM_INFRA/MFG1/MFG2；其余域未移植 | 高 | **P1** |
+| Pinctrl + EINT（206 GPIO/226 EINT） | ✅ | `pinctrl-mt6855` 最小工作集 + paris EINT；已用于触摸/按键 | — | — |
 | SPMI 控制器 | ❌ | `spmi-mtk-pmif` 加 mt6855 兼容 + 可选时钟（RTC 已绕过） | 中 | P2 |
-| PMIC regulator（MT6363/6369） | 🚧 | WMT 直接写 SPMI；缺 regulator 驱动 | 中 | P2 |
-| CPU DVFS / OPP | ❌ | 时钟 + OPP + `cpufreq-dt` | 高 | P2 |
+| PMIC regulator（MT6363/6369） | 🚧 | 仅 out-of-tree `mt6369_vtp`（VTP 3.0 V）；缺通用 regulator/MFD | 中 | P2 |
+| CPU DVFS / OPP | ✅ | `mediatek-cpufreq-hw` + LK LUT；两簇工作，按板级上限裁剪 | — | — |
 | CPU idle / suspend | ❌ | PSCI idle + PMIC + 时钟/pinctrl | 高 | P2 |
-| 温度传感器（LVTS/auxadc） | 🚧 | 驱动已编入，缺 DT/时钟；当前仅 battery zone | 中 | P1 |
+| 温度传感器（LVTS/auxadc） | ✅ | LVTS 22 zones；`cpu_big1`/`cpu_little1`/`gpu1` 等可读 | — | — |
 | SCP / ADSP | ❌ | remoteproc + 固件 | 高 | P2 |
-| GPU（PowerVR BXM-8-256） | ❌ | `drm/imagination` + MFG 电源域/时钟 + `rgx.fw`/`rgx.sh` | 高 | P2 |
+| GPU（PowerVR BXM-8-256） | ❌ | **阻塞：** 需要未发布的 `rogue_35.3.408.101_v1.fw`；vendor DDK 25.1 FWIF ABI 不兼容；备选是移植公开 DDK KM（数周–数月） | 高 | P2 |
 
 ### 显示与输入
 
 | 硬件 / 功能 | 状态 | 还需要什么 | 难度 | 优先级 |
 | --- | --- | --- | --- | --- |
-| 控制台（simpledrm + fbcon） | ✅ | — | — | — |
-| 背光 / 亮度 | ❌ | `mtk-leds`/PWM 驱动 + DT | 中 | **P0** |
-| KMS/DRM（mmsys/mutex/ovl/rdma） | ❌ | 移植 `mediatek-drm` | 高 | **P1** |
-| DSI PHY + panel | ❌ | `phy-mtk-mipi-dsi` + `o17_38_0c_0a` panel 驱动 | 高 | **P1** |
-| 触摸屏 | ❌ | FocalTech `ft3519t`（总线待确认）+ INT/RST + pinctrl | 中 | **P1** |
-| 电源 / 音量键 | ❌ | `gpio-keys` + pinctrl/EINT | 中 | **P1** |
+| 控制台（simpledrm + fbcon） | ✅ | 无硬件背光、无 KMS；软件关屏 `beryl-screen` | — | — |
+| 背光 / 亮度 | ❌ | **阻塞**：背光是 panel DCS `0x51`，需要可用 DSI 命令通道/KMS；当前无 `/sys/class/backlight` | 高 | **P1** |
+| KMS/DRM（mmsys/mutex/ovl/rdma） | ❌ | 已有 WIP 移植（`kernel/patches/wip`），完整 modeset 会硬挂 | 高 | **P1** |
+| DSI PHY + panel | ❌ | **阻塞**：LK 保持 DSC，主线 `mtk_dsi` 无 DSC；在 live stream 上重配 PHY/panel 会挂 | 高 | **P1** |
+| 触摸屏 | ✅ | FocalTech FT3519T，I2C0 `0x38`，MT-B 10 槽，`x-max=1057` | — | — |
+| 电源 / 音量键 | ✅ | AP `mtk-kpd`（VOL-DOWN）+ PMIC `mt6363_keys`（VOL-UP/POWER） | — | — |
 | 振动马达 | ❌ | `regulator-vibrator`（DTS 有节点） | 低 | P2 |
 | 闪光灯 / 手电筒 | ❌ | flashlight LED 驱动（DTS 有 `flashlight_core`） | 中 | P2 |
 | 指纹（Goodix） | ❌ | 移植 `goodix-fp` | 高 | P3 |
@@ -89,8 +104,8 @@ UFS/DRAM/PMIC/CONNSYS 的 gate 关错会死机；WiFi 初始化会直接写 SPMI
 | SD 卡 | 🚧 | DTS 有 `mmc0/mmc1`；确认卡槽 + `sdhci-mtk` | 中 | P3 |
 | USB 设备模式（ECM） | ✅ | — | — | — |
 | USB gadget 扩展（ACM/RNDIS/MTP） | 🚧 | configfs + systemd 单元扩展 | 低 | P1 |
-| USB Host / OTG | ❌ | MUSB `dr_mode=otg` + ID/VBUS + 角色切换 | 中 | **P1** |
-| Type-C / PD（MT6375 TCPC） | ❌ | 移植 TCPC 驱动 + DT | 高 | P2 |
+| USB Host / OTG | 🚧 | `dr_mode=otg` + MUSB dual-role/TCPC 补丁已入；启动 role 报 `none`，host 需手动切换，无可靠 ID/VBUS | 中 | **P1** |
+| Type-C / PD（MT6375 TCPC） | 🚧 | `TYPEC_TCPCI_MT6375` 驱动已编译；PD/角色切换未完整验证 | 高 | P2 |
 | 充电控制 / 电量计 | ✅ | 策略/校准（可选） | 低 | P2 |
 
 ### 无线、定位与红外
@@ -98,7 +113,7 @@ UFS/DRAM/PMIC/CONNSYS 的 gate 关错会死机；WiFi 初始化会直接写 SPMI
 | 硬件 / 功能 | 状态 | 还需要什么 | 难度 | 优先级 |
 | --- | --- | --- | --- | --- |
 | Wi-Fi STA（2.4/5 GHz） | ✅ | — | — | — |
-| Wi-Fi 热点（AP） | 🚧 | `nmcli device wifi hotspot` + DHCP/NAT 实测 | 低 | **P0** |
+| Wi-Fi 热点（AP） | 🚧 | 只能独立 `ap0` netdev，AP-only 可用；`wlan0` 原地 AP 失败，**不支持 STA+AP 并发** | 低 | **P0** |
 | Wi-Fi P2P | 🚧 | `p2p0/p2p1` 已注册；wpa_supplicant P2P 配置 | 低 | P3 |
 | 蓝牙（BR/EDR + LE） | ❌ | HCI 层（`stpbt`/`hci_mtk`）+ BT 固件；`btif_drv` 已有 | 中 | **P1** |
 | GNSS | ❌ | CONNSYS GNSS 通道 + `drivers/gnss/mtk.c` 适配 | 中 | P2 |
@@ -146,16 +161,18 @@ UFS/DRAM/PMIC/CONNSYS 的 gate 关错会死机；WiFi 初始化会直接写 SPMI
 
 ## 优先级
 
-**P0（现在）**：背光、电源/音量键、Wi-Fi 热点实测、RTC 关机保存实测、温度传感器。
-**P1（能用）**：时钟/电源域/pinctrl 最小驱动 → 触摸 + KMS/panel + 背光 → USB OTG + gadget 扩展 → 蓝牙 HCI。
+**P0（现在）**：日常稳定性、Wi-Fi AP 的限制文档化/实测、RTC 关机保存实测。
+**P1（能用）**：`clk-mt6855` + 完整 scpsys → KMS/DSI/panel/背光（先解决 DSC 或冷启动 DSI 初始化）→ USB OTG → 蓝牙 HCI。
 **P2（体验）**：音频、传感器、GNSS、红外、GPU、NFC/FM、SD、dm-crypt。
-**P3（长期）**：Modem/通话、指纹、摄像头、suspend/cpufreq、OTA、pmOS 集成、上游化。
+**P3（长期）**：Modem/通话、指纹、摄像头、suspend、OTA、pmOS 集成、上游化。
 
-> 背光、触摸、按键、红外可以先尝试“LK 已开时钟 + 最小 pinctrl/直接寄存器”先打通；
-> KMS/GPU/音频/摄像头/Modem 绕不开时钟/电源域/pinctrl。
+> 触摸、按键、cpufreq、温度已经完成；背光卡在 DSC/DSI，不是单独的 PWM/LED
+> 驱动问题。红外可以继续走“LK 已开时钟 + `spi-mt65xx` 最小支持”的路线；
+> KMS/GPU/音频/摄像头/Modem 绕不开完整时钟/电源域/pinctrl。
 
 ## 相关文档
 
+- `docs/STATUS.md` — 已验证可用/不可用、构建刷机、性能实测
 - `docs/TECH_DEBT.md` — 邪门方案/技术债清单（改代码前先看）
 - `docs/SYSTEMD_DOCKER.md` — systemd / NetworkManager / Docker / RTC 配置
 - `docs/PORTING_NOTES.md` — 寄存器、地址、LK 备注

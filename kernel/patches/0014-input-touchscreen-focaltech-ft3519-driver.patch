@@ -1,0 +1,538 @@
+--- /dev/null
++++ b/drivers/input/touchscreen/focaltech-ft3519.c
+@@ -0,0 +1,535 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * FocalTech FT3519/FT3519T I2C touchscreen driver
++ *
++ * Minimal mainline driver for the FT3519T controller used on the Xiaomi
++ * Redmi Note 14 5G (MediaTek MT6855, "beryl").  It implements probe, reset,
++ * threaded interrupt handling and multi-touch protocol B reporting only.
++ * The downstream driver's firmware download, gesture, pen, debugfs and
++ * sysfs interfaces are intentionally not ported; the panel controller is
++ * assumed to have valid firmware already programmed.
++ *
++ * Protocol facts extracted from the downstream fts_touch_i2c driver
++ * (FTS_CHIP_TYPE _FT3519T = 0x3519e489, FTS_DRIVER_VERSION "V4.1 20230424"):
++ *
++ *  - Chip ID: register 0xa3 (high byte) and 0x9f (low byte), expected
++ *    0x54/0x52.  Bootloader/patch IDs are 0x54/0x5b and 0x54/0x5e.
++ *  - Firmware version: register 0xa6.
++ *  - Touch data: read 62 bytes (2 header + 10 * 6) starting at register
++ *    0x01.  Byte 0 is the register address echo, byte 1 holds the event
++ *    type in the high nibble and the finger count in the low nibble.
++ *    Each 6-byte point record is laid out as:
++ *
++ *      [0] event<7:6>, x<14:11>, x<0> at bit 5
++ *      [1] x<10:3>
++ *      [2] id<7:4>, y<15:12>
++ *      [3] y<11:4>
++ *      [4] x<2:1> at bits 7:6, y<3:2> at bits 5:4
++ *      [5] y<0> at bit 7, area<6:0>
++ *
++ *    This is the downstream "super resolution" packing: coordinates are
++ *    16x scaled, so x >> 4 and y >> 4 give panel pixels.  The display
++ *    coordinates in the vendor DT (0x437f x 0x95ff) are exactly
++ *    1080 * 16 - 1 and 2400 * 16 - 1.  The vendor driver has no separate
++ *    pressure channel for this format (FTS_REPORT_PRESSURE_EN is 0); the
++ *    touch area is reported for ABS_MT_PRESSURE.
++ *  - Event types: 0x00 touch data, 0x80 gesture, 0x81 firmware init,
++ *    0x0b pen, 0x02 protocol v2 (not used over I2C here).
++ *  - Interrupt: active-low, threaded, IRQF_ONESHOT.  Reading the touch
++ *    data block releases the interrupt line; there is no ack register.
++ *  - Reset: RESET_N asserted (low) for at least 1 ms.  The vendor keeps
++ *    it asserted while the supply is enabled, then releases it and waits
++ *    100 ms before the first register access (probe) or 50 ms after a
++ *    runtime reset.
++ */
++
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/input.h>
++#include <linux/input/mt.h>
++#include <linux/interrupt.h>
++#include <linux/irq.h>
++#include <linux/minmax.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/property.h>
++#include <linux/regulator/consumer.h>
++#include <linux/slab.h>
++
++#define FT3519_REG_TOUCH_DATA		0x01
++#define FT3519_REG_CHIP_ID		0xa3
++#define FT3519_REG_CHIP_ID2		0x9f
++#define FT3519_REG_FW_VER		0xa6
++
++#define FT3519_CHIP_ID_H		0x54
++#define FT3519_CHIP_ID_L		0x52
++#define FT3519_BOOT_ID_L		0x5b
++#define FT3519_BL_ID_L			0x5e
++
++#define FT3519_MAX_SLOTS		10
++#define FT3519_POINT_LEN		6
++#define FT3519_DATA_HDR_LEN		2
++#define FT3519_TOUCH_DATA_LEN \
++	(FT3519_DATA_HDR_LEN + FT3519_MAX_SLOTS * FT3519_POINT_LEN)
++
++/* Panel pixels; the controller reports 16x scaled coordinates. */
++#define FT3519_X_MAX			1079U
++#define FT3519_Y_MAX			2399U
++
++#define FT3519_EVENT_TOUCH		0x00
++#define FT3519_EVENT_PEN		0x0b
++#define FT3519_EVENT_GESTURE		0x80
++#define FT3519_EVENT_FW_INIT		0x81
++
++#define FT3519_EVENT_DOWN		0
++#define FT3519_EVENT_UP			1
++#define FT3519_EVENT_CONTACT		2
++
++struct ft3519_ts {
++	struct i2c_client *client;
++	struct input_dev *input;
++	struct gpio_desc *reset_gpio;
++	struct regulator *vdd;
++	u32 x_max;		/* active touch width in panel pixels */
++	struct mutex bus_lock;	/* serializes I2C access */
++	u16 reported;		/* slots reported as down in the last frame */
++	u8 buf[FT3519_TOUCH_DATA_LEN];
++};
++
++static int ft3519_read(struct ft3519_ts *ts, u8 reg, u8 *buf, u16 len)
++{
++	struct i2c_msg msgs[2] = {
++		{
++			.addr = ts->client->addr,
++			.len = 1,
++			.buf = &reg,
++		},
++		{
++			.addr = ts->client->addr,
++			.flags = I2C_M_RD,
++			.len = len,
++			.buf = buf,
++		},
++	};
++	int num = ARRAY_SIZE(msgs);
++	int ret;
++
++	ret = i2c_transfer(ts->client->adapter, msgs, num);
++	if (ret < 0)
++		return ret;
++
++	return ret == num ? 0 : -EIO;
++}
++
++static int ft3519_read_reg(struct ft3519_ts *ts, u8 reg, u8 *val)
++{
++	return ft3519_read(ts, reg, val, 1);
++}
++
++/*
++ * Assert RESET_N for at least 1 ms, release it and let the firmware boot.
++ * The GPIO descriptor is active low, so a value of 1 asserts reset.
++ */
++static void ft3519_reset(struct ft3519_ts *ts, unsigned int boot_ms)
++{
++	if (ts->reset_gpio) {
++		gpiod_set_value_cansleep(ts->reset_gpio, 1);
++		usleep_range(1000, 2000);
++		gpiod_set_value_cansleep(ts->reset_gpio, 0);
++	}
++
++	msleep(boot_ms);
++}
++
++/**
++ * ft3519_wait_for_fw() - poll the chip ID until the firmware runs.
++ * @ts: driver data
++ *
++ * The vendor driver polls every 200 ms for up to 1 s after reset; use the
++ * same budget with a shorter interval.  A controller stuck in bootloader
++ * mode needs a firmware download, which this driver does not implement.
++ */
++static int ft3519_wait_for_fw(struct ft3519_ts *ts)
++{
++	struct device *dev = &ts->client->dev;
++	int i, ret = 0;
++	u8 idh = 0, idl = 0, fw = 0;
++
++	for (i = 0; i < 10; i++) {
++		ret = ft3519_read_reg(ts, FT3519_REG_CHIP_ID, &idh);
++		if (!ret && idh == FT3519_CHIP_ID_H)
++			break;
++		msleep(100);
++	}
++
++	if (i == 10) {
++		dev_err(dev, "no response from FT3519 at 0x%02x (last error %d, id 0x%02x)\n",
++			ts->client->addr, ret, idh);
++		return -ENODEV;
++	}
++
++	if (ft3519_read_reg(ts, FT3519_REG_CHIP_ID2, &idl))
++		idl = 0;
++	if (ft3519_read_reg(ts, FT3519_REG_FW_VER, &fw))
++		fw = 0;
++
++	if (idl == FT3519_BOOT_ID_L || idl == FT3519_BL_ID_L) {
++		dev_err(dev, "controller is in bootloader mode (id 0x%02x%02x)\n",
++			idh, idl);
++		dev_err(dev, "firmware download is not supported, giving up\n");
++		return -ENODEV;
++	}
++
++	if (idl != FT3519_CHIP_ID_L)
++		dev_warn(dev, "unexpected chip id 0x%02x%02x (expected 0x%02x%02x), continuing\n",
++			 idh, idl, FT3519_CHIP_ID_H, FT3519_CHIP_ID_L);
++
++	dev_info(dev, "FocalTech FT3519 chip id 0x%02x%02x, firmware 0x%02x\n",
++		 idh, idl, fw);
++
++	return 0;
++}
++
++static unsigned int ft3519_parse_x(const u8 *p)
++{
++	unsigned int x;
++
++	x = ((p[0] & 0x0f) << 11) |
++	    (p[1] << 3) |
++	    ((p[4] & 0xc0) >> 5) |
++	    ((p[0] & 0x20) >> 5);
++
++	return x >> 4;
++}
++
++static unsigned int ft3519_parse_y(const u8 *p)
++{
++	unsigned int y;
++
++	y = ((p[2] & 0x0f) << 12) |
++	    (p[3] << 4) |
++	    ((p[4] & 0x30) >> 2) |
++	    ((p[0] & 0x10) >> 3) |
++	    ((p[5] & 0x80) >> 7);
++
++	return y >> 4;
++}
++
++/*
++ * The touch sensor's active area is slightly narrower than the display:
++ * measured max X is ~1057 while the panel is 1080 wide.  DT can declare the
++ * real active width with "focaltech,x-max" and this stretches it over the
++ * full 0..FT3519_X_MAX range.  Y already reaches the full height.
++ */
++static unsigned int ft3519_cal_x(const struct ft3519_ts *ts, unsigned int x)
++{
++	if (ts->x_max && ts->x_max < FT3519_X_MAX)
++		x = (x * FT3519_X_MAX) / ts->x_max;
++
++	return min(x, FT3519_X_MAX);
++}
++
++static void ft3519_release_all(struct ft3519_ts *ts)
++{
++	int i;
++
++	for (i = 0; i < FT3519_MAX_SLOTS; i++) {
++		input_mt_slot(ts->input, i);
++		input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, false);
++	}
++
++	ts->reported = 0;
++	input_mt_sync_frame(ts->input);
++	input_sync(ts->input);
++}
++
++/*
++ * The firmware can reboot itself (event 0x81 or an all-0xff payload).
++ * Release all contacts and pulse reset; the controller reloads its
++ * configuration from internal flash, so no register restore is needed.
++ */
++static void ft3519_recover(struct ft3519_ts *ts)
++{
++	struct device *dev = &ts->client->dev;
++	int i, ret;
++	u8 id = 0;
++
++	mutex_lock(&ts->bus_lock);
++	ft3519_reset(ts, 60);
++	for (i = 0; i < 10; i++) {
++		ret = ft3519_read_reg(ts, FT3519_REG_CHIP_ID, &id);
++		if (!ret && id == FT3519_CHIP_ID_H)
++			break;
++		msleep(100);
++	}
++	mutex_unlock(&ts->bus_lock);
++
++	if (i == 10)
++		dev_err(dev, "recovery failed, chip id 0x%02x (last error %d)\n",
++			id, ret);
++	else
++		dev_info(dev, "controller recovered, chip id 0x%02x\n", id);
++}
++
++static irqreturn_t ft3519_irq(int irq, void *dev_id)
++{
++	struct ft3519_ts *ts = dev_id;
++	struct input_dev *input = ts->input;
++	u8 *buf = ts->buf;
++	unsigned int event, fingers;
++	u16 down = 0;
++	u16 stale;
++	int ret, i;
++
++	mutex_lock(&ts->bus_lock);
++	ret = ft3519_read(ts, FT3519_REG_TOUCH_DATA, buf, sizeof(ts->buf));
++	mutex_unlock(&ts->bus_lock);
++
++	if (ret) {
++		dev_err_ratelimited(&ts->client->dev,
++				    "failed to read touch data: %d\n", ret);
++		return IRQ_HANDLED;
++	}
++
++	event = buf[1] >> 4;
++	fingers = buf[1] & 0x0f;
++
++	if (event == FT3519_EVENT_FW_INIT ||
++	    (buf[1] == 0xff && buf[2] == 0xff &&
++	     buf[3] == 0xff && buf[4] == 0xff)) {
++		dev_warn(&ts->client->dev,
++			 "controller reported firmware init, recovering\n");
++		ft3519_release_all(ts);
++		ft3519_recover(ts);
++		return IRQ_HANDLED;
++	}
++
++	if (event != FT3519_EVENT_TOUCH) {
++		dev_dbg_ratelimited(&ts->client->dev,
++				    "ignoring touch event 0x%02x\n", event);
++		return IRQ_HANDLED;
++	}
++
++	if (fingers > FT3519_MAX_SLOTS) {
++		dev_warn_ratelimited(&ts->client->dev,
++				     "invalid finger count %u\n", fingers);
++		return IRQ_HANDLED;
++	}
++
++	for (i = 0; i < FT3519_MAX_SLOTS; i++) {
++		const u8 *p = &buf[FT3519_DATA_HDR_LEN + i * FT3519_POINT_LEN];
++		unsigned int id = p[2] >> 4;
++		unsigned int flag = p[0] >> 6;
++		unsigned int area;
++		unsigned int x, y;
++
++		if (id >= FT3519_MAX_SLOTS)
++			break;
++
++		if (flag != FT3519_EVENT_DOWN && flag != FT3519_EVENT_CONTACT) {
++			input_mt_slot(input, id);
++			input_mt_report_slot_state(input, MT_TOOL_FINGER, false);
++			continue;
++		}
++
++		x = ft3519_cal_x(ts, min(ft3519_parse_x(p), FT3519_X_MAX));
++		y = min(ft3519_parse_y(p), FT3519_Y_MAX);
++		area = p[5] & 0x7f;
++		if (!area)
++			area = 1;
++
++		input_mt_slot(input, id);
++		input_mt_report_slot_state(input, MT_TOOL_FINGER, true);
++		input_report_abs(input, ABS_MT_POSITION_X, x);
++		input_report_abs(input, ABS_MT_POSITION_Y, y);
++		input_report_abs(input, ABS_MT_TOUCH_MAJOR, area);
++		input_report_abs(input, ABS_MT_PRESSURE, area);
++
++		down |= BIT(id);
++	}
++
++	/*
++	 * INPUT_MT_DIRECT does not auto-drop contacts missing from a frame,
++	 * so release any slot that was down in the previous frame but is
++	 * absent from this one (mirrors the downstream point-count fixup).
++	 */
++	stale = ts->reported & ~down;
++	for (i = 0; i < FT3519_MAX_SLOTS; i++) {
++		if (stale & BIT(i)) {
++			input_mt_slot(input, i);
++			input_mt_report_slot_state(input, MT_TOOL_FINGER, false);
++		}
++	}
++	ts->reported = down;
++
++	input_mt_sync_frame(input);
++	input_sync(input);
++
++	return IRQ_HANDLED;
++}
++
++static int ft3519_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct ft3519_ts *ts;
++	struct input_dev *input;
++	u32 irq_flags;
++	int ret;
++
++	if (!i2c_check_functionality(client->adapter, I2C_FUNC_I2C))
++		return dev_err_probe(dev, -ENODEV,
++				     "adapter does not support plain I2C transfers\n");
++
++	if (client->irq <= 0)
++		return dev_err_probe(dev, -ENXIO, "no interrupt configured\n");
++
++	ts = devm_kzalloc(dev, sizeof(*ts), GFP_KERNEL);
++	if (!ts)
++		return -ENOMEM;
++
++	ts->client = client;
++	mutex_init(&ts->bus_lock);
++	i2c_set_clientdata(client, ts);
++
++	if (device_property_read_u32(dev, "focaltech,x-max", &ts->x_max) ||
++	    !ts->x_max || ts->x_max > FT3519_X_MAX)
++		ts->x_max = FT3519_X_MAX;
++
++	/*
++	 * vtouch-supply feeds the touch controller and is marked
++	 * regulator-always-on by the vendor DT, so a missing or not yet
++	 * registered provider must not keep the touchscreen from probing.
++	 */
++	ts->vdd = devm_regulator_get_optional(dev, "vtouch");
++	if (IS_ERR(ts->vdd)) {
++		ret = PTR_ERR(ts->vdd);
++		ts->vdd = NULL;
++		if (ret != -ENODEV && ret != -ENOENT && ret != -EPROBE_DEFER) {
++			return dev_err_probe(dev, ret,
++					     "failed to get vtouch supply\n");
++		}
++		dev_warn(dev, "vtouch supply unavailable (%d), assuming always-on\n",
++			 ret);
++	}
++
++	ts->reset_gpio = devm_gpiod_get_optional(dev, "reset", GPIOD_OUT_HIGH);
++	if (IS_ERR(ts->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(ts->reset_gpio),
++				     "failed to get reset gpio\n");
++
++	/* GPIOD_OUT_HIGH asserts RESET_N (active low). */
++	msleep(1);
++
++	if (ts->vdd) {
++		ret = regulator_enable(ts->vdd);
++		if (ret)
++			return dev_err_probe(dev, ret,
++					     "failed to enable vtouch supply\n");
++	}
++
++	msleep(1);
++	if (ts->reset_gpio)
++		gpiod_set_value_cansleep(ts->reset_gpio, 0);
++	msleep(100);	/* vendor: 100 ms after releasing reset at probe */
++
++	ret = ft3519_wait_for_fw(ts);
++	if (ret)
++		goto err_disable_vdd;
++
++	input = devm_input_allocate_device(dev);
++	if (!input) {
++		ret = -ENOMEM;
++		goto err_disable_vdd;
++	}
++
++	input->name = "FocalTech FT3519 Touchscreen";
++	input->id.bustype = BUS_I2C;
++	input->dev.parent = dev;
++
++	input_set_abs_params(input, ABS_MT_POSITION_X, 0, FT3519_X_MAX, 0, 0);
++	input_set_abs_params(input, ABS_MT_POSITION_Y, 0, FT3519_Y_MAX, 0, 0);
++	input_set_abs_params(input, ABS_MT_TOUCH_MAJOR, 0, 127, 0, 0);
++	input_set_abs_params(input, ABS_MT_PRESSURE, 0, 127, 0, 0);
++	input_set_capability(input, EV_KEY, BTN_TOUCH);
++
++	ret = input_mt_init_slots(input, FT3519_MAX_SLOTS, INPUT_MT_DIRECT);
++	if (ret) {
++		dev_err_probe(dev, ret, "failed to init MT slots\n");
++		goto err_disable_vdd;
++	}
++
++	ts->input = input;
++
++	irq_flags = irq_get_trigger_type(client->irq);
++	if (!irq_flags)
++		irq_flags = IRQF_TRIGGER_FALLING;
++	irq_flags |= IRQF_ONESHOT;
++
++	ret = devm_request_threaded_irq(dev, client->irq, NULL, ft3519_irq,
++					irq_flags, client->name, ts);
++	if (ret) {
++		dev_err_probe(dev, ret, "failed to request irq %d\n",
++			      client->irq);
++		goto err_disable_vdd;
++	}
++
++	ret = input_register_device(input);
++	if (ret) {
++		dev_err_probe(dev, ret, "failed to register input device\n");
++		goto err_disable_vdd;
++	}
++
++	dev_info(dev, "FT3519 touchscreen ready: irq %d%s%s\n", client->irq,
++		 ts->reset_gpio ? ", reset gpio" : "",
++		 ts->vdd ? ", vtouch supply" : "");
++
++	return 0;
++
++err_disable_vdd:
++	if (ts->vdd)
++		regulator_disable(ts->vdd);
++	return ret;
++}
++
++static void ft3519_remove(struct i2c_client *client)
++{
++	struct ft3519_ts *ts = i2c_get_clientdata(client);
++
++	if (ts->reset_gpio)
++		gpiod_set_value_cansleep(ts->reset_gpio, 1);
++	if (ts->vdd)
++		regulator_disable(ts->vdd);
++}
++
++static const struct of_device_id ft3519_of_match[] = {
++	{ .compatible = "focaltech,ft3519" },
++	/*
++	 * The live vendor DT node still uses the downstream compatible until
++	 * the DTS fragment is merged; accept it as a fallback for bring-up.
++	 */
++	{ .compatible = "focaltech,fts" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ft3519_of_match);
++
++static const struct i2c_device_id ft3519_i2c_id[] = {
++	{ "focaltech-ft3519", 0 },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, ft3519_i2c_id);
++
++static struct i2c_driver ft3519_i2c_driver = {
++	.driver = {
++		.name = "focaltech-ft3519",
++		.of_match_table = ft3519_of_match,
++	},
++	.probe = ft3519_probe,
++	.remove = ft3519_remove,
++	.id_table = ft3519_i2c_id,
++};
++module_i2c_driver(ft3519_i2c_driver);
++
++MODULE_AUTHOR("beryl mainline bring-up");
++MODULE_DESCRIPTION("FocalTech FT3519/FT3519T I2C touchscreen driver");
++MODULE_LICENSE("GPL");

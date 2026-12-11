@@ -1,0 +1,342 @@
+--- a/drivers/cpufreq/mediatek-cpufreq-hw.c
++++ b/drivers/cpufreq/mediatek-cpufreq-hw.c
+@@ -55,7 +55,25 @@
+ struct mtk_cpufreq_variant {
+ 	int (*init)(struct mtk_cpufreq_priv *priv);
+ 	const u16 reg_offsets[REG_ARRAY_SIZE];
++	/*
++	 * Optional per-performance-domain maximum frequency, in kHz.  Only
++	 * used by variants that validate the hardware LUT before enabling
++	 * the DVFS engine (MT6855).  The board DT is the source of truth for
++	 * the maximum frequency; the LUT is programmed by the bootloader and
++	 * Linux must not trust it blindly.
++	 */
++	const u32 *max_freq_khz;
++	const u8 nr_domains;
+ 	const bool is_hybrid_dvfs;
++	/*
++	 * The original Mediatek HW driver fetches a "cpu" regulator for
++	 * every present CPU, which is needed on SoCs where Linux owns the
++	 * CPU rail.  On MT6855 the rails are always-on and the HW DVFS/PMIC
++	 * path performs voltage scaling; do not poke them from Linux.
++	 */
++	const bool needs_cpu_regulator;
++	/* Validate the LUT contents and the current perf state before use. */
++	const bool validate_lut;
+ };
+ 
+ static const struct mtk_cpufreq_variant cpufreq_mtk_base_variant = {
+@@ -67,6 +85,7 @@
+ 		[REG_EM_POWER_TBL]	= 0x90,
+ 		[REG_FREQ_LATENCY]	= 0x110,
+ 	},
++	.needs_cpu_regulator = true,
+ };
+ 
+ static int mtk_cpufreq_hw_mt8196_init(struct mtk_cpufreq_priv *priv)
+@@ -90,8 +109,37 @@
+ 		[REG_FREQ_LATENCY]	= 0x114,
+ 	},
+ 	.is_hybrid_dvfs = true,
++	.needs_cpu_regulator = true,
+ };
+ 
++/*
++ * MT6855 (beryl): the CSRAM at 0x11bc00 is owned by LK/MCUPM and already
++ * contains the frequency LUT for both clusters at boot.  Linux must only
++ * read the LUT and write the performance index; it must not touch the
++ * LUT, the PLLs or the VPROC rails.  The vendor's own cpufreq-hw driver
++ * uses REG_FREQ_LATENCY = 0x114 for this SoC (not the 0x110 used by the
++ * generic MT8183/MT8195 variant).
++ */
++static const u32 mt6855_max_freq_khz[] = {
++	2000000,	/* performance-domain0: 6x Cortex-A55, vendor DTS mt6855.dts:641 */
++	2200000,	/* performance-domain1: 2x Cortex-A78, vendor DTS mt6855.dts:725 */
++};
++
++static const struct mtk_cpufreq_variant cpufreq_mtk_mt6855_variant = {
++	.reg_offsets = {
++		[REG_FREQ_LUT_TABLE]	= 0x0,
++		[REG_FREQ_ENABLE]	= 0x84,
++		[REG_FREQ_PERF_STATE]	= 0x88,
++		[REG_FREQ_HW_STATE]	= 0x8c,
++		[REG_EM_POWER_TBL]	= 0x90,
++		[REG_FREQ_LATENCY]	= 0x114,
++	},
++	.max_freq_khz = mt6855_max_freq_khz,
++	.nr_domains = ARRAY_SIZE(mt6855_max_freq_khz),
++	.needs_cpu_regulator = false,
++	.validate_lut = true,
++};
++
+ static int __maybe_unused
+ mtk_cpufreq_get_cpu_power(struct device *cpu_dev, unsigned long *uW,
+ 			  unsigned long *KHz)
+@@ -139,6 +187,9 @@
+ 	struct mtk_cpufreq_domain *data = policy->driver_data;
+ 	unsigned int target_freq;
+ 
++	if (data->parent->variant->validate_lut && index >= data->nr_opp)
++		return -EINVAL;
++
+ 	if (data->parent->fdvfs) {
+ 		target_freq = policy->freq_table[index].frequency;
+ 		mtk_cpufreq_hw_fdvfs_switch(target_freq, policy);
+@@ -162,7 +213,16 @@
+ 	data = policy->driver_data;
+ 
+ 	index = readl_relaxed(data->reg_bases[REG_FREQ_PERF_STATE]);
+-	index = min(index, LUT_MAX_ENTRIES - 1);
++	if (data->parent->variant->validate_lut) {
++		if (index >= data->nr_opp) {
++			dev_warn_once(data->parent->dev,
++				      "invalid perf state %u (nr_opp=%d), clamping\n",
++				      index, data->nr_opp);
++			index = data->nr_opp - 1;
++		}
++	} else {
++		index = min(index, LUT_MAX_ENTRIES - 1);
++	}
+ 
+ 	return data->table[index].frequency;
+ }
+@@ -171,10 +231,19 @@
+ 					       unsigned int target_freq)
+ {
+ 	struct mtk_cpufreq_domain *data = policy->driver_data;
+-	unsigned int index;
++	int index;
+ 
+ 	index = cpufreq_table_find_index_dl(policy, target_freq, false);
+ 
++	/*
++	 * The LUT is validated before the driver is registered for MT6855,
++	 * so this should not happen.  Clamp rather than write a negative
++	 * index (which would become 0xffffffff) into the performance
++	 * register.
++	 */
++	if (index < 0)
++		index = 0;
++
+ 	if (data->parent->fdvfs)
+ 		mtk_cpufreq_hw_fdvfs_switch(target_freq, policy);
+ 	else
+@@ -216,6 +285,75 @@
+ 	return 0;
+ }
+ 
++static void mtk_cpufreq_hw_release_domain(struct mtk_cpufreq_domain *data)
++{
++	iounmap(data->base);
++	release_mem_region(data->res->start, resource_size(data->res));
++}
++
++/*
++ * The LUT lives in CSRAM and is programmed by LK/MCUPM.  On MT6855 we must
++ * not write it, but we also must not trust it: if LK did not initialise the
++ * DVFS table, the LUT reads back as zeroes (or garbage) and writing a
++ * performance index derived from it can select an undefined frequency.
++ * Refuse to register cpufreq in that case, leaving the bootloader-set
++ * frequency untouched.
++ */
++static int mtk_cpu_validate_lut(struct mtk_cpufreq_domain *data, int index)
++{
++	const struct mtk_cpufreq_variant *variant = data->parent->variant;
++	struct device *dev = data->parent->dev;
++	u32 max_khz = 0;
++	int i;
++
++	if (!variant->validate_lut)
++		return 0;
++
++	if (data->nr_opp < 2) {
++		dev_err(dev, "Domain-%d: LUT has only %d valid entr%s, refusing\n",
++			index, data->nr_opp,
++			data->nr_opp == 1 ? "y" : "ies");
++		return -EINVAL;
++	}
++
++	if (variant->max_freq_khz) {
++		if (index >= variant->nr_domains) {
++			dev_err(dev, "Domain-%d: no board maximum known, refusing\n",
++				index);
++			return -EINVAL;
++		}
++		max_khz = variant->max_freq_khz[index];
++	}
++
++	for (i = 0; i < data->nr_opp; i++) {
++		u32 freq = data->table[i].frequency;
++
++		if (freq < 300000 || freq > 3000000) {
++			dev_err(dev, "Domain-%d: LUT[%d] = %u kHz out of range, refusing\n",
++				index, i, freq);
++			return -EINVAL;
++		}
++
++		if (i && freq >= data->table[i - 1].frequency) {
++			dev_err(dev, "Domain-%d: LUT not strictly descending at %d, refusing\n",
++				index, i);
++			return -EINVAL;
++		}
++	}
++
++	if (max_khz && data->table[0].frequency > max_khz + 5000) {
++		dev_err(dev, "Domain-%d: LUT top %u kHz exceeds board max %u kHz, refusing\n",
++			index, data->table[0].frequency, max_khz);
++		return -EINVAL;
++	}
++
++	dev_info(dev, "Domain-%d: %d OPPs from LUT, %u..%u kHz (validated)\n",
++		 index, data->nr_opp, data->table[data->nr_opp - 1].frequency,
++		 data->table[0].frequency);
++
++	return 0;
++}
++
+ static int mtk_cpu_resources_init(struct platform_device *pdev,
+ 				  struct cpufreq_policy *policy,
+ 				  struct mtk_cpufreq_priv *priv)
+@@ -277,9 +415,16 @@
+ 	ret = mtk_cpu_create_freq_table(pdev, data);
+ 	if (ret) {
+ 		dev_info(dev, "Domain-%d failed to create freq table\n", index);
++		mtk_cpufreq_hw_release_domain(data);
+ 		return ret;
+ 	}
+ 
++	ret = mtk_cpu_validate_lut(data, index);
++	if (ret) {
++		mtk_cpufreq_hw_release_domain(data);
++		return ret;
++	}
++
+ 	policy->freq_table = data->table;
+ 	policy->driver_data = data;
+ 
+@@ -313,18 +458,42 @@
+ 	policy->cpuinfo.transition_latency = latency;
+ 	policy->fast_switch_possible = true;
+ 
++	/*
++	 * On MT6855 the LUT is only trustworthy if the performance state
++	 * register already points at one of its rows.  Do this read-back
++	 * before writing REG_FREQ_ENABLE so a half-initialised CSRAM is left
++	 * exactly as LK programmed it.
++	 */
++	if (data->parent->variant->validate_lut) {
++		unsigned int cur = readl_relaxed(data->reg_bases[REG_FREQ_PERF_STATE]);
++
++		if (cur >= data->nr_opp) {
++			dev_err(&pdev->dev,
++				"CPU%d: perf state %u outside LUT (%d OPPs), refusing\n",
++				policy->cpu, cur, data->nr_opp);
++			mtk_cpufreq_hw_release_domain(data);
++			return -EINVAL;
++		}
++	}
++
+ 	/* HW should be in enabled state to proceed now */
+ 	writel_relaxed(0x1, data->reg_bases[REG_FREQ_ENABLE]);
+ 	if (readl_poll_timeout(data->reg_bases[REG_FREQ_HW_STATE], sig,
+ 			       (sig & pwr_hw) == pwr_hw, POLL_USEC,
+ 			       TIMEOUT_USEC)) {
+ 		if (!(sig & CPUFREQ_HW_STATUS)) {
+-			pr_info("cpufreq hardware of CPU%d is not enabled\n",
++			dev_err(&pdev->dev,
++				"CPU%d: cpufreq hardware is not enabled, refusing\n",
+ 				policy->cpu);
++			/* Leave the engine disabled if it was not running. */
++			writel_relaxed(0x0, data->reg_bases[REG_FREQ_ENABLE]);
++			mtk_cpufreq_hw_release_domain(data);
+ 			return -ENODEV;
+ 		}
+ 
+-		pr_info("SVS of CPU%d is not enabled\n", policy->cpu);
++		dev_warn(&pdev->dev,
++			 "CPU%d: SVS is not enabled; voltage scaling relies on the CSRAM/LK tables\n",
++			 policy->cpu);
+ 	}
+ 
+ 	return 0;
+@@ -333,13 +502,10 @@
+ static void mtk_cpufreq_hw_cpu_exit(struct cpufreq_policy *policy)
+ {
+ 	struct mtk_cpufreq_domain *data = policy->driver_data;
+-	struct resource *res = data->res;
+-	void __iomem *base = data->base;
+ 
+ 	/* HW should be in paused state now */
+ 	writel_relaxed(0x0, data->reg_bases[REG_FREQ_ENABLE]);
+-	iounmap(base);
+-	release_mem_region(res->start, resource_size(res));
++	mtk_cpufreq_hw_release_domain(data);
+ }
+ 
+ static void mtk_cpufreq_register_em(struct cpufreq_policy *policy)
+@@ -368,34 +534,40 @@
+ static int mtk_cpufreq_hw_driver_probe(struct platform_device *pdev)
+ {
+ 	struct mtk_cpufreq_priv *priv;
+-	const void *data;
++	const struct mtk_cpufreq_variant *variant;
+ 	int ret, cpu;
+ 	struct device *cpu_dev;
+ 	struct regulator *cpu_reg;
+ 
+-	/* Make sure that all CPU supplies are available before proceeding. */
+-	for_each_present_cpu(cpu) {
+-		cpu_dev = get_cpu_device(cpu);
+-		if (!cpu_dev)
+-			return dev_err_probe(&pdev->dev, -EPROBE_DEFER,
+-					     "Failed to get cpu%d device\n", cpu);
++	variant = of_device_get_match_data(&pdev->dev);
++	if (!variant)
++		return -EINVAL;
+ 
+-		cpu_reg = devm_regulator_get(cpu_dev, "cpu");
+-		if (IS_ERR(cpu_reg))
+-			return dev_err_probe(&pdev->dev, PTR_ERR(cpu_reg),
+-					     "CPU%d regulator get failed\n", cpu);
++	/*
++	 * Make sure that all CPU supplies are available before proceeding.
++	 * MT6855 does not expose CPU rails to Linux on purpose: the rails
++	 * are always-on and the HW DVFS/PMIC path scales them from the
++	 * CSRAM table.  Do not fetch (and later write) them here.
++	 */
++	if (variant->needs_cpu_regulator) {
++		for_each_present_cpu(cpu) {
++			cpu_dev = get_cpu_device(cpu);
++			if (!cpu_dev)
++				return dev_err_probe(&pdev->dev, -EPROBE_DEFER,
++						     "Failed to get cpu%d device\n", cpu);
++
++			cpu_reg = devm_regulator_get(cpu_dev, "cpu");
++			if (IS_ERR(cpu_reg))
++				return dev_err_probe(&pdev->dev, PTR_ERR(cpu_reg),
++						     "CPU%d regulator get failed\n", cpu);
++		}
+ 	}
+ 
+-
+-	data = of_device_get_match_data(&pdev->dev);
+-	if (!data)
+-		return -EINVAL;
+-
+ 	priv = devm_kzalloc_obj(&pdev->dev, *priv);
+ 	if (!priv)
+ 		return -ENOMEM;
+ 
+-	priv->variant = data;
++	priv->variant = variant;
+ 	priv->dev = &pdev->dev;
+ 
+ 	if (priv->variant->init) {
+@@ -420,6 +592,7 @@
+ }
+ 
+ static const struct of_device_id mtk_cpufreq_hw_match[] = {
++	{ .compatible = "mediatek,mt6855-cpufreq-hw", .data = &cpufreq_mtk_mt6855_variant },
+ 	{ .compatible = "mediatek,cpufreq-hw", .data = &cpufreq_mtk_base_variant },
+ 	{ .compatible = "mediatek,mt8196-cpufreq-hw", .data = &cpufreq_mtk_mt8196_variant },
+ 	{}

@@ -1,0 +1,48 @@
+--- a/drivers/soc/mediatek/mtk-mmsys.c
++++ b/drivers/soc/mediatek/mtk-mmsys.c
+@@ -159,6 +159,35 @@
+ 	struct reset_controller_dev rcdev;
+ 	struct cmdq_client_reg cmdq_base;
+ };
++
++/*
++ * MT6855 display gate bootstrap.
++ *
++ * The vendor clk-mt6855-mmsys driver models three set/clr gates that the
++ * mainline fixed-clock stubs deliberately do not:
++ *   CLK_MM_DISP_DSI0    MM0 set 0x104 / sta 0x100, bit 29
++ *   CLK_MM_DISP_APB_BUS MM1 set 0x114 / sta 0x110, bit 1
++ *   CLK_MM_DSI          MM2 set 0x1a4 / sta 0x1a0, bit 0
++ * (drivers/clk/mediatek/clk-mt6855-mmsys.c, mm0/1/2_cg_regs and GATE_MM*).
++ *
++ * LK enables them for the boot splash and clk_ignore_unused keeps the vendor
++ * clock driver from ever gating them, but relying on that is fragile: if a
++ * gate is off, the first DSI register access can return 0xffffffff and the
++ * mtk_dsi IRQ handler's DSI_BUSY loop spins forever.  Write the SET bits
++ * unconditionally (idempotent) before the DRM components probe.  The parent
++ * disp0_ck is left as LK programmed it; there is no MT6855 topckgen driver.
++ */
++static void mt6855_mmsys_enable_disp_gates(struct mtk_mmsys *mmsys,
++					   struct device *dev)
++{
++	writel(BIT(29), mmsys->regs + 0x104);
++	writel(BIT(1), mmsys->regs + 0x114);
++	writel(BIT(0), mmsys->regs + 0x1a4);
++
++	dev_info(dev, "mt6855 disp gates: mm0=0x%08x mm1=0x%08x mm2=0x%08x\n",
++		 readl(mmsys->regs + 0x100), readl(mmsys->regs + 0x110),
++		 readl(mmsys->regs + 0x1a0));
++}
+ 
+ static void mtk_mmsys_update_bits(struct mtk_mmsys *mmsys, u32 offset, u32 mask, u32 val,
+ 				  struct cmdq_pkt *cmdq_pkt)
+@@ -406,6 +435,9 @@
+ 	}
+ 
+ 	mmsys->data = of_device_get_match_data(&pdev->dev);
++
++	if (of_device_is_compatible(dev->of_node, "mediatek,mt6855-mmsys"))
++		mt6855_mmsys_enable_disp_gates(mmsys, dev);
+ 
+ 	if (mmsys->data->num_resets > 0) {
+ 		spin_lock_init(&mmsys->lock);

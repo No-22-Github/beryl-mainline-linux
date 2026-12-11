@@ -1,0 +1,179 @@
+--- a/drivers/cpufreq/mediatek-cpufreq-hw.c
++++ b/drivers/cpufreq/mediatek-cpufreq-hw.c
+@@ -50,6 +50,9 @@
+ 	struct resource *res;
+ 	void __iomem *base;
+ 	int nr_opp;
++	/* Number of LUT rows above the board maximum, marked invalid. */
++	int first_valid_opp;
++	int nr_valid_opp;
+ };
+ 
+ struct mtk_cpufreq_variant {
+@@ -140,6 +143,20 @@
+ 	.validate_lut = true,
+ };
+ 
++/*
++ * Return the frequency represented by LUT row @index.  Clipped rows keep
++ * their real hardware frequency in driver_data while their frequency field
++ * is CPUFREQ_ENTRY_INVALID, so the cpufreq core skips them without losing
++ * the LUT-index mapping used by PERF_STATE.
++ */
++static u32 mtk_lut_freq(struct mtk_cpufreq_domain *data, int index)
++{
++	if (data->parent->variant->validate_lut)
++		return data->table[index].driver_data;
++
++	return data->table[index].frequency;
++}
++
+ static int __maybe_unused
+ mtk_cpufreq_get_cpu_power(struct device *cpu_dev, unsigned long *uW,
+ 			  unsigned long *KHz)
+@@ -155,12 +172,13 @@
+ 	data = policy->driver_data;
+ 
+ 	for (i = 0; i < data->nr_opp; i++) {
+-		if (data->table[i].frequency < *KHz)
++		if (mtk_lut_freq(data, i) < *KHz)
+ 			break;
+ 	}
+-	i--;
++	if (i > 0)
++		i--;
+ 
+-	*KHz = data->table[i].frequency;
++	*KHz = mtk_lut_freq(data, i);
+ 	/* Provide micro-Watts value to the Energy Model */
+ 	*uW = readl_relaxed(data->reg_bases[REG_EM_POWER_TBL] +
+ 			    i * LUT_ROW_SIZE);
+@@ -187,7 +205,9 @@
+ 	struct mtk_cpufreq_domain *data = policy->driver_data;
+ 	unsigned int target_freq;
+ 
+-	if (data->parent->variant->validate_lut && index >= data->nr_opp)
++	if (data->parent->variant->validate_lut &&
++	    (index >= data->nr_opp ||
++	     data->table[index].frequency == CPUFREQ_ENTRY_INVALID))
+ 		return -EINVAL;
+ 
+ 	if (data->parent->fdvfs) {
+@@ -220,10 +240,18 @@
+ 				      index, data->nr_opp);
+ 			index = data->nr_opp - 1;
+ 		}
+-	} else {
+-		index = min(index, LUT_MAX_ENTRIES - 1);
++
++		/*
++		 * A clipped row still describes the real hardware frequency;
++		 * report it so CPUFREQ_NEED_INITIAL_FREQ_CHECK notices that the
++		 * bootloader left the cluster above the board maximum and
++		 * forces a transition to a valid row.
++		 */
++		return mtk_lut_freq(data, index);
+ 	}
+ 
++	index = min(index, LUT_MAX_ENTRIES - 1);
++
+ 	return data->table[index].frequency;
+ }
+ 
+@@ -238,18 +266,23 @@
+ 	/*
+ 	 * The LUT is validated before the driver is registered for MT6855,
+ 	 * so this should not happen.  Clamp rather than write a negative
+-	 * index (which would become 0xffffffff) into the performance
+-	 * register.
++	 * index (which would become 0xffffffff) or a clipped row into the
++	 * performance register.
+ 	 */
+-	if (index < 0)
++	if (data->parent->variant->validate_lut) {
++		if (index < 0 || index >= data->nr_opp ||
++		    data->table[index].frequency == CPUFREQ_ENTRY_INVALID)
++			index = data->first_valid_opp;
++	} else if (index < 0) {
+ 		index = 0;
++	}
+ 
+ 	if (data->parent->fdvfs)
+ 		mtk_cpufreq_hw_fdvfs_switch(target_freq, policy);
+ 	else
+ 		writel_relaxed(index, data->reg_bases[REG_FREQ_PERF_STATE]);
+ 
+-	return policy->freq_table[index].frequency;
++	return mtk_lut_freq(data, index);
+ }
+ 
+ static int mtk_cpu_create_freq_table(struct platform_device *pdev,
+@@ -273,6 +306,7 @@
+ 			break;
+ 
+ 		data->table[i].frequency = freq;
++		data->table[i].driver_data = freq;
+ 
+ 		dev_dbg(dev, "index=%d freq=%d\n", i, data->table[i].frequency);
+ 
+@@ -304,6 +338,9 @@
+ 	const struct mtk_cpufreq_variant *variant = data->parent->variant;
+ 	struct device *dev = data->parent->dev;
+ 	u32 max_khz = 0;
++	int first_valid = 0;
++	int clipped = 0;
++	int valid;
+ 	int i;
+ 
+ 	if (!variant->validate_lut)
+@@ -341,15 +378,45 @@
+ 		}
+ 	}
+ 
+-	if (max_khz && data->table[0].frequency > max_khz + 5000) {
+-		dev_err(dev, "Domain-%d: LUT top %u kHz exceeds board max %u kHz, refusing\n",
+-			index, data->table[0].frequency, max_khz);
++	if (max_khz) {
++		/*
++		 * The LUT can contain hardware states above the board maximum
++		 * (the A78 LUT starts at 2.5 GHz while beryl is validated to
++		 * 2.2 GHz).  Do not raise the board cap and do not shift the
++		 * remaining rows: PERF_STATE is written with the LUT index, so
++		 * mark the out-of-range rows invalid and keep every usable row
++		 * at its original index.  The real frequency stays in
++		 * driver_data for mtk_lut_freq().
++		 */
++		for (i = 0; i < data->nr_opp; i++) {
++			if (data->table[i].frequency <= max_khz)
++				continue;
++
++			data->table[i].frequency = CPUFREQ_ENTRY_INVALID;
++			clipped++;
++		}
++
++		if (clipped) {
++			first_valid = clipped;
++			dev_info(dev,
++				 "Domain-%d: clipped %d entries above board max %u kHz\n",
++				 index, clipped, max_khz);
++		}
++	}
++
++	valid = data->nr_opp - clipped;
++	if (valid < 2) {
++		dev_err(dev, "Domain-%d: only %d OPPs left after clipping, refusing\n",
++			index, valid);
+ 		return -EINVAL;
+ 	}
+ 
++	data->first_valid_opp = first_valid;
++	data->nr_valid_opp = valid;
++
+ 	dev_info(dev, "Domain-%d: %d OPPs from LUT, %u..%u kHz (validated)\n",
+-		 index, data->nr_opp, data->table[data->nr_opp - 1].frequency,
+-		 data->table[0].frequency);
++		 index, valid, mtk_lut_freq(data, data->nr_opp - 1),
++		 mtk_lut_freq(data, first_valid));
+ 
+ 	return 0;
+ }

@@ -1,0 +1,64 @@
+/*
+ * MT6855 SCPSYS power domains for mainline (drivers/pmdomain/mediatek/
+ * mtk-pm-domains.c), applied on top of kernel/dts/live_mt6855_beryl.dts.
+ *
+ * Domain IDs are the vendor ABI, see
+ * include/dt-bindings/power/mediatek,mt6855-power.h:
+ *   DISP = 12, MM_INFRA = 13, MFG1 = 16, MFG2 = 17
+ *
+ * Only these four domains get a child node.  The driver's onecell xlate
+ * returns -ENOENT for every other ID, so MD(0), CONN(1), UFS0(2), AUDIO(3),
+ * ISP(4-6), VDE(7), VEN(8), CAM(9-11), MM_PROC(14) and CSI_RX(15) are never
+ * touched.  Do not add them: CONN (Wi-Fi/BT/CONNSYS) and UFS0 must not be
+ * gated by this driver at all.
+ *
+ * The vendor node is a single "mediatek,mt6855-scpsys" + "syscon" node that
+ * is both the syscon and the power controller; mainline consumers therefore
+ * keep using `power-domains = <&scpsys N>` unchanged (KMS/GPU/DTS agents do
+ * not need to edit their nodes).
+ *
+ * NOTE: the existing `clocks` / `clock-names` properties on this node are
+ * intentionally left alone and are NOT parsed by mtk-pm-domains (which reads
+ * clocks from the power-domain child nodes).  There is no clk-mt6855 provider
+ * yet, so no clocks are listed below: the kernel keeps the bootloader state
+ * thanks to `clk_ignore_unused`.  When clk-mt6855 lands, add e.g.
+ *   clocks = <&topckgen CLK_TOP_DISP_SEL>;
+ *   clock-names = "disp";            (no '-' => basic clock)
+ * to the matching power-domain node.
+ */
+&scpsys {
+	compatible = "mediatek,mt6855-scpsys", "syscon";
+	#address-cells = <1>;
+	#size-cells = <0>;
+	#power-domain-cells = <1>;
+
+	/* MM_INFRA (13): parent of DISP, owns SMI common / GCE / IOMMU */
+	power-domain@d {
+		reg = <13>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+		#power-domain-cells = <1>;
+		/* INFRACFG_AO @0x10001000, TOP_AXI_PROT_EN registers */
+		mediatek,infracfg = <&infracfg_ao_clk>;
+
+		/* DISP (12): DDP / DSI / LARB0-1 / MDP */
+		power-domain@c {
+			reg = <12>;
+			#power-domain-cells = <0>;
+			mediatek,infracfg = <&infracfg_ao_clk>;
+		};
+	};
+
+	/* MFG1 (16): GPU MTCMOS, powered on by the GPU driver on demand */
+	power-domain@10 {
+		reg = <16>;
+		#power-domain-cells = <0>;
+		mediatek,infracfg = <&infracfg_ao_clk>;
+	};
+
+	/* MFG2 (17): GPU MTCMOS, no bus protection in the vendor table */
+	power-domain@11 {
+		reg = <17>;
+		#power-domain-cells = <0>;
+	};
+};

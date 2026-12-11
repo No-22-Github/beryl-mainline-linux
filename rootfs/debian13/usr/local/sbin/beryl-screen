@@ -1,0 +1,34 @@
+#!/bin/sh
+# beryl-screen - software screen off/on for the simpledrm console/Orbital.
+#
+# The panel backlight is DCS 0x51 inside the (currently unbound) panel driver,
+# so real brightness/panel-sleep is unavailable.  This blacks the framebuffer
+# (AMOLED black pixels are off), unbinds fbcon so logs cannot repaint it, and
+# stops the local console.  Touch/keys stay active.
+set -u
+
+case "${1:-}" in
+off)
+	systemctl stop beryl-console.service getty@tty1.service 2>/dev/null
+	pkill -x Orbital 2>/dev/null
+	echo 0 > /sys/class/vtconsole/vtcon1/bind 2>/dev/null
+	echo 4 > /sys/class/graphics/fb0/blank 2>/dev/null
+	dd if=/dev/zero of=/dev/fb0 bs=1M count=16 2>/dev/null
+	;;
+on)
+	echo 0 > /sys/class/graphics/fb0/blank 2>/dev/null
+	echo 1 > /sys/class/vtconsole/vtcon1/bind 2>/dev/null
+	systemctl start getty@tty1.service 2>/dev/null
+	;;
+orbital)
+	echo 0 > /sys/class/graphics/fb0/blank 2>/dev/null
+	echo 1 > /sys/class/vtconsole/vtcon1/bind 2>/dev/null
+	cd /opt/orbital || exit 1
+	setsid ./run-orbital.sh --scale 2.2 --touch-input-path /dev/input/event2 \
+		>/tmp/orbital.log 2>&1 < /dev/null &
+	;;
+*)
+	echo "usage: $0 {off|on|orbital}" >&2
+	exit 2
+	;;
+esac

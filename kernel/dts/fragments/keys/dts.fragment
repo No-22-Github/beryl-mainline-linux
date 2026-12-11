@@ -1,0 +1,64 @@
+/*
+ * Power / volume keys on beryl (MT6855).
+ *
+ * The live vendor DT already contains the complete node; only the driver
+ * compatible has to be matched and wakeup has to be enabled.  Existing
+ * properties (from kernel/dts/live_mt6855_beryl.dts:5387-5411):
+ *
+ *   keypad: kp@1c00e000 {
+ *           compatible = "mediatek,kp";
+ *           reg = <0x00 0x1c00e000 0x00 0x1000>;
+ *           interrupts = <0x00 0x6e 0x01 0x00>;   // GIC_SPI 110, rising
+ *           mediatek,key-debounce-ms = <0x400>;   // written raw, ~31 ms
+ *           mediatek,hw-map-num = <0x48>;         // 72 hw codes
+ *           mediatek,hw-init-map = <0x72 0 ...>;  // [0] = 114 = KEY_VOLUMEDOWN
+ *           clocks = <&clk26m>; clock-names = "kpd";
+ *           mediatek,sw-pwrkey = <0x74>;          // 116 = KEY_POWER
+ *           mediatek,hw-pwrkey = <0x08>;          // hw code 8
+ *           mediatek,sw-rstkey = <0x73>;          // 115 = KEY_VOLUMEUP
+ *           mediatek,hw-rstkey = <0x11>;          // hw code 17
+ *           ...
+ *   };
+ *
+ * No pinctrl is needed on this board.  The keys are PMIC (MT6363) pins that
+ * are scanned by the PMIC KPD and forwarded to the AP KPD block.  The AP KPD
+ * matrix pins (GPIO57/58/59/60 and 157/158/159/160/161/162) are unused here:
+ * neither the live DT nor the beryl board DTS (vendor beryl.dts) defines a
+ * keypad pinctrl state.  Muxing them would be a guess and, if the mt6855
+ * pinctrl driver is not built, a pinctrl-0 reference would defer the keypad
+ * probe forever.  The state below is therefore commented out as reference
+ * only (numeric values are (pin << 8) | function from
+ * include/dt-bindings/pinctrl/mt6855-pinfunc.h):
+ *
+ *   &pio {
+ *           kpd_pins_default: kpdgpiodefault {
+ *                   pins_cmd_dat {
+ *                           pinmux = <0x3901>,  // GPIO57 func 1 KPROW0_VCORE
+ *                                    <0x3a01>,  // GPIO58 func 1 KPROW1_VCORE
+ *                                    <0x3b01>,  // GPIO59 func 1 KPCOL0_VLP
+ *                                    <0x3c01>,  // GPIO60 func 1 KPCOL1_VCORE
+ *                                    <0x9d02>,  // GPIO157 func 2 KPROW2
+ *                                    <0x9e02>,  // GPIO158 func 2 KPCOL2
+ *                                    <0x9f02>,  // GPIO159 func 2 KPROW0_VLP
+ *                                    <0xa002>,  // GPIO160 func 2 KPROW1_VLP
+ *                                    <0xa102>,  // GPIO161 func 2 KPCOL1_VLP
+ *                                    <0xa205>;  // GPIO162 func 5 KPCOL1_VCORE
+ *                           bias-pull-up = <102>;  // MTK_PUPD_SET_R1R0_10
+ *                           input-enable;
+ *                           input-schmitt-enable;
+ *                   };
+ *           };
+ *   };
+ *   &keypad {
+ *           pinctrl-names = "default";
+ *           pinctrl-0 = <&kpd_pins_default>;
+ *   };
+ *
+ * Do not enable the block above without hardware evidence: GPIO57-60 and
+ * 157-162 carry other functions on this platform (e.g. SIM, MD_INT, SCL0),
+ * and the vendor beryl board DTS deliberately has no keypad pinmux.
+ */
+&keypad {
+	compatible = "mediatek,kp";
+	wakeup-source;
+};

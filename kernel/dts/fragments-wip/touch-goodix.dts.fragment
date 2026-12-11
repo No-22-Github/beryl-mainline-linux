@@ -1,0 +1,114 @@
+/*
+ * Goodix GT9896S touchscreen on MT6855 "beryl" (Redmi Note 14 5G).
+ *
+ * Live-DT facts this fragment relies on:
+ *   spi3: spi3@11013000   compatible "mediatek,mt6983-spi", reg 0x11013000,
+ *                         IRQ 462 (0x1ce), clocks parent/sel/spi,
+ *                         mediatek,pad-select = <0>, no status, no child.
+ *   pio:  pinctrl         206 GPIOs, EINT controller, #interrupt-cells = <2>.
+ *   vreg_fixed_3v3        always-on regulator-fixed at the root node.
+ *
+ * Pin numbers come from the vendor board setup:
+ *   INT  = GPIO22, active-low / falling  (vendor goodix,irq-flags = <2>)
+ *   RST  = GPIO3,  RESET_N active low    (vendor drives 0 then 1)
+ *   SPI3 = GPIO73 CLK, 74 CSB, 75 MO, 76 MI, drive-strength 2
+ *          (vendor cust_mt6855_touch_1080x2400.dtsi:77-84)
+ *
+ * Numeric pinmux values (mainline encoding (pin << 8) | func):
+ *   PINMUX_GPIO22__FUNC_GPIO22  = 0x1600
+ *   PINMUX_GPIO3__FUNC_GPIO3    = 0x0300
+ *   PINMUX_GPIO73__FUNC_SPI3_CLK = 0x4902
+ *   PINMUX_GPIO74__FUNC_SPI3_CSB = 0x4A02
+ *   PINMUX_GPIO75__FUNC_SPI3_MO  = 0x4B02
+ *   PINMUX_GPIO76__FUNC_SPI3_MI  = 0x4C02
+ *
+ * No cs-gpios: MTK SPI drives the CSB pad from the controller
+ * (mediatek,pad-select = <0>, which is already in the live DT).
+ */
+
+&spi3 {
+	status = "okay";
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	pinctrl-names = "default";
+	pinctrl-0 = <&gt9896s_spi_default>;
+
+	goodix@0 {
+		compatible = "goodix,gt9896s";
+		reg = <0>;			/* CS0 */
+		spi-max-frequency = <1000000>;
+
+		interrupt-parent = <&pio>;
+		interrupts = <22 2>;		/* EINT22, IRQ_TYPE_EDGE_FALLING */
+
+		/*
+		 * RESET_N is active low: flag 1 == GPIO_ACTIVE_LOW.  The
+		 * driver asserts it (logical 1 -> physical low), waits 2 ms,
+		 * releases it and waits 100 ms.
+		 */
+		reset-gpios = <&pio 3 1>;
+
+		/*
+		 * The real rail is MT6369 VTP (always-on, no mainline
+		 * regulator driver yet).  Point the consumer at the already
+		 * registered always-on fixed regulator so probe does not
+		 * defer on a missing supplier; LK/PMIC leave VTP enabled.
+		 */
+		vdd-supply = <&vreg_fixed_3v3>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&gt9896s_int_default &gt9896s_reset_default>;
+
+		/* Panel native resolution; report path clamps to these. */
+		touchscreen-size-x = <1080>;
+		touchscreen-size-y = <2400>;
+
+		status = "okay";
+	};
+};
+
+/*
+ * Decoy: the stock DTBO also carries a FocalTech node on i2c0 @0x38 with
+ * the same GPIO22/GPIO3 lines (kernel/dts/live_mt6855_beryl.dts:480-499).  Only the
+ * Goodix IC is populated, so mask the FocalTech node.
+ *
+ * This override only takes effect when the fragment is merged into dtbo_a
+ * (path A) or applied after the stock DTBO: LK re-applies dtbo_a over the
+ * vendor_boot DTB, so a base-DTB-only status change is overwritten.  It is
+ * harmless if the FocalTech driver is not built; its i2c probe returns
+ * -ENXIO anyway.  Do NOT merge work/touch/dts.fragment (which defines the
+ * same focaltech@38 child) together with this file in one source merge.
+ */
+&i2c0 {
+	focaltech@38 {
+		status = "disabled";
+	};
+};
+
+&pio {
+	gt9896s_int_default: gt9896s-int-default {
+		pins-irq {
+			pinmux = <0x1600>;	/* GPIO22 func 0, EINT input */
+			input-enable;
+			bias-pull-up;
+		};
+	};
+
+	gt9896s_reset_default: gt9896s-reset-default {
+		pins-rst {
+			pinmux = <0x0300>;	/* GPIO3 func 0 */
+			output-high;		/* RESET_N deasserted */
+		};
+	};
+
+	gt9896s_spi_default: gt9896s-spi-default {
+		pins-spi {
+			pinmux = <0x4902>,	/* GPIO73 SPI3_CLK */
+				 <0x4A02>,	/* GPIO74 SPI3_CSB */
+				 <0x4B02>,	/* GPIO75 SPI3_MO */
+				 <0x4C02>;	/* GPIO76 SPI3_MI */
+			drive-strength = <2>;
+		};
+	};
+};

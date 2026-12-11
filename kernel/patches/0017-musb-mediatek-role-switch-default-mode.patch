@@ -1,0 +1,99 @@
+--- a/drivers/usb/musb/mediatek.c
++++ b/drivers/usb/musb/mediatek.c
+@@ -13,6 +13,7 @@
+ #include <linux/of.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
++#include <linux/string.h>
+ #include <linux/usb/role.h>
+ #include <linux/usb/usb_phy_generic.h>
+ #include "musb_core.h"
+@@ -49,6 +50,7 @@
+ 	enum phy_mode phy_mode;
+ 	struct clk_bulk_data clks[MTK_MUSB_CLKS_NUM];
+ 	enum usb_role role;
++	enum usb_role default_role;
+ 	struct usb_role_switch *role_sw;
+ };
+ 
+@@ -248,6 +250,16 @@
+ 		return -EINVAL;
+ 	}
+ 
++	/*
++	 * musb_core requests MUSB_OTG once right after platform init.  Do not
++	 * let that request undo role-switch-default-mode; a later explicit
++	 * OTG request still goes through.
++	 */
++	if (mode == MUSB_OTG && glue->default_role != USB_ROLE_NONE) {
++		glue->default_role = USB_ROLE_NONE;
++		return 0;
++	}
++
+ 	mtk_otg_switch_set(glue, new_role);
+ 	return 0;
+ }
+@@ -284,6 +296,20 @@
+ 
+ 	phy_set_mode(glue->phy, glue->phy_mode);
+ 
++	/*
++	 * Honour role-switch-default-mode.  musb_core starts in device mode
++	 * (MUSB_DEV_MODE) but the OTG glue would otherwise leave the PHY in
++	 * OTG mode, which does not force the MT6855 T-PHY ID pin state.  Put
++	 * the PHY in device mode so the default role behaves like the legacy
++	 * dr_mode = "peripheral" (same as the pre-OTG bring-up).
++	 */
++	if (musb->port_mode == MUSB_OTG &&
++	    glue->default_role == USB_ROLE_DEVICE) {
++		glue->role = USB_ROLE_DEVICE;
++		glue->phy_mode = PHY_MODE_USB_DEVICE;
++		phy_set_mode(glue->phy, glue->phy_mode);
++	}
++
+ #if defined(CONFIG_USB_INVENTRA_DMA)
+ 	musb_writel(musb->mregs, MUSB_HSDMA_INTR,
+ 		    DMA_INTR_STATUS_MSK | DMA_INTR_UNMASK_SET_MSK);
+@@ -396,7 +422,34 @@
+ 	.id = PLATFORM_DEVID_AUTO,
+ 	.dma_mask = DMA_BIT_MASK(32),
+ };
++
++/*
++ * Optional initial role.  Only "peripheral" is implemented: musb_core comes
++ * up in device mode, so this simply pins the glue and PHY to the same state
++ * the controller already starts in.  A "host" default would have to start the
++ * HCD session before musb_core registers the HCD; leave that to the role
++ * switch / userspace.
++ */
++static void mtk_musb_parse_default_mode(struct mtk_glue *glue,
++					struct device_node *np)
++{
++	const char *mode;
++	int ret;
+ 
++	glue->default_role = USB_ROLE_NONE;
++
++	ret = of_property_read_string(np, "role-switch-default-mode", &mode);
++	if (ret)
++		return;
++
++	if (!strcmp(mode, "peripheral"))
++		glue->default_role = USB_ROLE_DEVICE;
++	else
++		dev_warn(glue->dev,
++			 "role-switch-default-mode '%s' not supported, keeping OTG\n",
++			 mode);
++}
++
+ static int mtk_musb_probe(struct platform_device *pdev)
+ {
+ 	struct musb_hdrc_platform_data *pdata;
+@@ -445,6 +498,7 @@
+ 	case USB_DR_MODE_OTG:
+ 		glue->phy_mode = PHY_MODE_USB_OTG;
+ 		glue->role = USB_ROLE_NONE;
++		mtk_musb_parse_default_mode(glue, np);
+ 		break;
+ 	default:
+ 		return dev_err_probe(&pdev->dev, -EINVAL,

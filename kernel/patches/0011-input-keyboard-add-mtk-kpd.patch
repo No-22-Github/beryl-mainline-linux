@@ -1,0 +1,32 @@
+--- a/drivers/input/keyboard/Kconfig
++++ b/drivers/input/keyboard/Kconfig
+@@ -757,7 +757,19 @@
+ 
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called pmic-keys.
++
++config KEYBOARD_MTK_KPD
++	tristate "MediaTek KPD keypad support"
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	help
++	  Say Y here if you want to use the MediaTek KPD keypad controller
++	  found on MT6779/MT6855 and similar SoCs.  This driver reports the
++	  hardware key matrix, including PMIC power/reset keys forwarded
++	  through the KPD block, through the input subsystem.
+ 
++	  To compile this driver as a module, choose M here: the module
++	  will be called mtk-kpd.
++
+ config KEYBOARD_CYPRESS_SF
+ 	tristate "Cypress StreetFighter touchkey support"
+ 	depends on I2C
+--- a/drivers/input/keyboard/Makefile
++++ b/drivers/input/keyboard/Makefile
+@@ -46,6 +46,7 @@
+ obj-$(CONFIG_KEYBOARD_MPR121)		+= mpr121_touchkey.o
+ obj-$(CONFIG_KEYBOARD_MT6779)		+= mt6779-keypad.o
+ obj-$(CONFIG_KEYBOARD_MTK_PMIC) 	+= mtk-pmic-keys.o
++obj-$(CONFIG_KEYBOARD_MTK_KPD)		+= mtk-kpd.o
+ obj-$(CONFIG_KEYBOARD_NEWTON)		+= newtonkbd.o
+ obj-$(CONFIG_KEYBOARD_NSPIRE)		+= nspire-keypad.o
+ obj-$(CONFIG_KEYBOARD_OMAP)		+= omap-keypad.o

@@ -1,0 +1,30 @@
+/*
+ * Panel fragment for the DSC-aligned bring-up (replaces the
+ * xiaomi,lk-handover variant in work/dsi-panel/dts.fragment).
+ *
+ * The LK splash leaves the Samsung S6E8FC3X01 DDIC in DSC mode (9d 01 +
+ * 9e PPS) while the mainline DSI host can only emit uncompressed RGB888.
+ * This fragment therefore drops xiaomi,lk-handover: the panel driver does a
+ * full VCI/reset/init sequence, which both resets the DDIC's DSC state and
+ * aligns its FFC/dimming registers with the mainline 1080x2400@60 mode.
+ *
+ * The mainline mode is 183859 kHz, htotal 1260, vtotal 2432 (the vendor's
+ * 120 Hz blanking at 60 Hz), i.e. 1.103 Gbit/s/lane -- the same link rate
+ * the vendor used with DSC, so it stays within the vendor-proven DSI rate
+ * and under the stock mtk_dsi 1.5 Gbit/s cap.  The vendor 60 Hz mode with
+ * VFP 2452 (vtotal 4864) needs 2.206 Gbit/s and is a separate test.
+ *
+ * No power-supply/regulator properties: VDDI/VCI are GPIO switches on this
+ * board, not regulators.  led-en (GPIO161) is driven by the panel driver.
+ */
+&{/soc/dsi@14017000/panel1@0} {
+	compatible = "xiaomi,o17-38-0c-0a", "dsi_panel_o17_38_0c_0a_fhdp_vdo,lcm";
+	led-en-gpios = <&pio 161 0>;
+	status = "okay";
+	/* no xiaomi,lk-handover: full reset + init is required to clear DSC */
+};
+
+/* The vendor fallback/alternate panel on VC 1 must stay disabled. */
+&{/soc/dsi@14017000/panel2@0} {
+	status = "disabled";
+};

@@ -1,0 +1,57 @@
+# 工作 DTS 片段
+
+这些片段是当前**已验证工作集**，由 `scripts/dtb/build-flashables.sh` 合并到
+仓库里的 stock base DTS（`kernel/dts/stock_mt6855_beryl_simplefb.dts`），
+生成 `dtbo_a` 和/或 `vendor_boot_a` 的 DTB。
+
+片段语法是普通的 DTS overlay 片段：
+
+```dts
+&label {
+	property = <value>;
+};
+
+&{/path/to/node} {
+	...
+};
+```
+
+`/delete-property/`、`/delete-node/` 只在**源码合并**（base DTS）里有效；
+写进 DTBO overlay 会被 LK 的 overlay 合并忽略，因此需要删除属性的片段必须
+走 path B（vendor_boot base），不能只放 dtbo。
+
+## 当前片段
+
+| 片段 | 目标 | 交付路径 | 说明 |
+| --- | --- | --- | --- |
+| `pinctrl/dts.fragment` | `&pio` | path B（base-safe） | 补全 paris pinctrl 的 4 个 EINT bank 和 reg 列表；触摸 INT/按键依赖 |
+| `scpsys/dts.fragment` | `&scpsys` | path B | 只注册 DISP / MM_INFRA / MFG1 / MFG2 四个域；**不要**加 CONN/UFS0，否则 Wi-Fi/UFS 会被 gate |
+| `thermal/dts.fragment` | `&efuse`, `&lvts` | path B | MT6855 efuse/lvts 兼容串；LVTS 22 zones |
+| `cpufreq/dts.fragment` | `&performance` | path B | 选择 MT6855 variant；频率表来自 LK 写入 CSRAM 的 LUT，OPP 只作板级上限文档 |
+| `keys/dts.fragment` | `&keypad` | path B | AP KPD 兼容串；VOL-DOWN 走 KPD，POWER/VOL-UP 由 `mt6363_keys` 模块处理 |
+| `usb-otg/dts.fragment` | `&usb` | path B | `dr_mode = "otg"`、`role-switch-default-mode = "peripheral"`；配合 MUSB/TCPC 补丁 |
+| `touch/dts.fragment` | `&i2c0`, `&pio` | path A（dtbo） | FocalTech FT3519T：compatible、reset GPIO、`x-max = <1057>`、MT6369 VTP regulator 节点；已验证镜像走 dtbo_a |
+
+KMS/DSI/panel 的片段已移到 `kernel/dts/fragments-wip/kms/`，不能放进工作集。
+
+`build-flashables.sh` 会自动把片段分类：
+
+- 目标 label/path 在 base DTB 中存在，且不与 stock dtbo 的属性冲突 → 可进 path B；
+- 依赖 dtbo 创建的节点，或覆盖 stock dtbo 的属性 → 只能进 path A（dtbo_a）。
+
+## 已验证组合
+
+当前真机验证过的组合是：
+
+- **vendor_boot**：`pinctrl` + `scpsys` + `thermal` + `cpufreq` + `keys` + `usb-otg`；
+- **dtbo_a**：`touch`（FocalTech + VTP + x-max）。
+
+`kms` 片段不在其中。不要直接把 `fragments-wip/` 的内容加到默认构建。
+
+## 注意
+
+- 片段里的 `&label` 必须存在于 stock base DTB 或 stock dtbo 中；否则
+  `classify-fragments.py` 会报 `label not present`。
+- 改片段后必须重新生成 DTB 并重启验证；DTB 不随 kernel Image 一起更新。
+- `work/recon/live-fdt.dts` 是本地从设备 dump 的参考，不入库（`work/` 被
+  gitignore）；仓库内的参考副本是 `kernel/dts/live_mt6855_beryl.dts`。

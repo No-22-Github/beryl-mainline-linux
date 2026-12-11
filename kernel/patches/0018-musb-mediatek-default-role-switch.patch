@@ -1,0 +1,20 @@
+--- a/drivers/usb/musb/mediatek.c
++++ b/drivers/usb/musb/mediatek.c
+@@ -305,9 +305,14 @@
+ 	 */
+ 	if (musb->port_mode == MUSB_OTG &&
+ 	    glue->default_role == USB_ROLE_DEVICE) {
+-		glue->role = USB_ROLE_DEVICE;
+-		glue->phy_mode = PHY_MODE_USB_DEVICE;
+-		phy_set_mode(glue->phy, glue->phy_mode);
++		if (glue->role_sw)
++			usb_role_switch_set_role(glue->role_sw,
++						 USB_ROLE_DEVICE);
++		else {
++			glue->role = USB_ROLE_DEVICE;
++			glue->phy_mode = PHY_MODE_USB_DEVICE;
++			phy_set_mode(glue->phy, glue->phy_mode);
++		}
+ 	}
+ 
+ #if defined(CONFIG_USB_INVENTRA_DMA)

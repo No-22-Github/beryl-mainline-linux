@@ -1,0 +1,91 @@
+/*
+ * MT6855 (beryl) cpufreq DT fragment.
+ *
+ * mediatek-cpufreq-hw does NOT consume operating-points-v2: it builds its
+ * frequency table from the hardware LUT in CSRAM at 0x11bc00, which LK/MCUPM
+ * programs before the kernel starts.  The OPP tables below are therefore
+ * documentation / board caps only; do not expect them to appear in
+ * scaling_available_frequencies.
+ *
+ * The only vendor-documented frequencies we can prove for this SoC are the
+ * per-cluster maxima in the vendor DTS (clock-frequency).  The vendor OSS
+ * kernel has no static MT6855 LUT/OPP table; the authoritative intermediate
+ * list is read back from CSRAM at runtime.  Do not copy the MT6833 vendor
+ * L-table/B-table here: MT6833 is a different SoC.
+ *
+ * Runtime sources of truth after boot:
+ *   /sys/devices/system/cpu/cpufreq/policy0/scaling_available_frequencies
+ *   /sys/devices/system/cpu/cpufreq/policy6/scaling_available_frequencies
+ *   dmesg: "Domain-N: <n> OPPs from LUT, <min>..<max> kHz (validated)"
+ */
+
+&performance {
+	/*
+	 * Select the MT6855 variant of the driver (LUT validation,
+	 * REG_FREQ_LATENCY = 0x114, no CPU regulator pokes).  Keep the
+	 * generic compatible as fallback for older kernels.
+	 */
+	compatible = "mediatek,mt6855-cpufreq-hw", "mediatek,cpufreq-hw";
+};
+
+&{/cpus} {
+	opp_table_cpu_little: opp-table-cpu-little {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		/* vendor mt6855.dts:641 (cpu0..cpu5 clock-frequency) */
+		opp-2000000000 {
+			opp-hz = /bits/ 64 <2000000000>;
+		};
+	};
+
+	opp_table_cpu_big: opp-table-cpu-big {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		/* vendor mt6855.dts:725,739 (cpu6/cpu7 clock-frequency) */
+		opp-2200000000 {
+			opp-hz = /bits/ 64 <2200000000>;
+		};
+	};
+};
+
+&cpu0 {
+	performance-domains = <&performance 0>;
+	operating-points-v2 = <&opp_table_cpu_little>;
+};
+
+&cpu1 {
+	performance-domains = <&performance 0>;
+	operating-points-v2 = <&opp_table_cpu_little>;
+};
+
+&cpu2 {
+	performance-domains = <&performance 0>;
+	operating-points-v2 = <&opp_table_cpu_little>;
+};
+
+&cpu3 {
+	performance-domains = <&performance 0>;
+	operating-points-v2 = <&opp_table_cpu_little>;
+};
+
+&cpu4 {
+	performance-domains = <&performance 0>;
+	operating-points-v2 = <&opp_table_cpu_little>;
+};
+
+&cpu5 {
+	performance-domains = <&performance 0>;
+	operating-points-v2 = <&opp_table_cpu_little>;
+};
+
+&cpu6 {
+	performance-domains = <&performance 1>;
+	operating-points-v2 = <&opp_table_cpu_big>;
+};
+
+&cpu7 {
+	performance-domains = <&performance 1>;
+	operating-points-v2 = <&opp_table_cpu_big>;
+};

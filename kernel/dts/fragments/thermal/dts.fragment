@@ -1,0 +1,153 @@
+/*
+ * MT6855 (beryl) thermal bring-up fragment.
+ *
+ * Merged onto the authoritative live DT (kernel/dts/live_mt6855_beryl.dts) by the
+ * supervisor.  Only properties that mainline cannot consume as-is are
+ * changed; the vendor thermal zone nodes are kept.
+ */
+
+/*
+ * The vendor efuse node is "mediatek,devinfo".  That compatible is served
+ * by a vendor-only nvmem driver which reads /chosen/atag,devinfo instead
+ * of the efuse registers, so mainline has no provider for it at all.
+ *
+ * The hardware block at 0x11c10000 is the standard MediaTek efuse
+ * controller: store the cells as raw byte ranges (the child nodes already
+ * do: data1 = 0x1d0/0x10, data2 = 0x2f8/0x50).  "mediatek,mt6855-efuse"
+ * is added to drivers/nvmem/mtk-efuse.c; "mediatek,efuse" stays as the
+ * generic fallback.
+ */
+&efuse {
+	compatible = "mediatek,mt6855-efuse", "mediatek,efuse";
+};
+
+&lvts {
+	/*
+	 * There is no clk-mt6855 clock driver yet, so <&infracfg_ao_clk 0>
+	 * (CLK_IFRAO_THERM) has no provider and devm_clk_get_enabled()
+	 * would defer forever.  The LVTS gate itself is left enabled by LK
+	 * (thermal protection is armed before kernel entry) and
+	 * clk_ignore_unused keeps it that way; bind the always-on 26 MHz
+	 * oscillator so the driver has a valid clock handle.
+	 */
+	clocks = <&clk26m>;
+	clock-names = "lvts_clk";
+
+	/*
+	 * resets = <&infracfg_rst 0>, <&infracfg_rst 1> must not be used:
+	 *   - the mainline driver only takes reset index 0 and would
+	 *     assert/deassert the live AP controller while the MCU domain
+	 *     is still running;
+	 *   - LK already initialised LVTS and armed the 113.5 C hardware
+	 *     reboot trip; resetting the block can drop that protection.
+	 * The driver treats the reset control as optional.
+	 */
+	/delete-property/ resets;
+
+	/*
+	 * Use the names mandated by the mainline binding.  The driver
+	 * resolves each name to the matching phandle in "nvmem-cells", so
+	 * order (e_data1 then e_data2) is what matters.
+	 */
+	nvmem-cell-names = "lvts-calib-data-1", "lvts-calib-data-2";
+};
+
+/*
+ * The vendor zones already parse: all 22 zones have trips, hysteresis and
+ * thermal-sensors = <&lvts N>.  Zone 0 ("soc_max") is a software
+ * aggregate over all sensors and has no hardware sensor behind it, so
+ * mainline's lvts driver cannot register it; the 21 real sensors are DT
+ * ids 1..21 (hardware index + 1), which is exactly the vendor mapping.
+ *
+ * Only the three zones that matter for bring-up are re-targeted: big
+ * CPU (cpu_big1 = TS1_0), little CPU (cpu_little1 = TS2_0) and GPU
+ * (gpu1 = TS4_0).  The other zones keep their vendor trips; their
+ * "passive" type is harmless because no cooling maps are attached and
+ * cpufreq is not proven yet.
+ *
+ * No cooling-maps are added on purpose: cpufreq/OPP support is not
+ * available yet (see work/cpufreq).  The trips are warning + orderly
+ * shutdown only and stay below the 113.5 C hardware reboot trip armed by
+ * LK.
+ *
+ * polling-delay is set so the thermal core re-evaluates these zones even
+ * if the shared LVTS interrupt is not wired up yet (it also guarantees
+ * set_trips() is called, which programs the OFFSETH/OFFSETL interrupt
+ * thresholds used by the driver).
+ */
+&thermal_zones {
+	cpu_big1 {
+		polling-delay = <1000>;
+		polling-delay-passive = <0>;
+
+		trips {
+			cpu-big1-hot {
+				temperature = <80000>;
+				hysteresis = <2000>;
+				type = "hot";
+			};
+
+			cpu-big1-alert {
+				temperature = <95000>;
+				hysteresis = <2000>;
+				type = "hot";
+			};
+
+			cpu-big1-crit {
+				temperature = <110000>;
+				hysteresis = <2000>;
+				type = "critical";
+			};
+		};
+	};
+
+	cpu_little1 {
+		polling-delay = <1000>;
+		polling-delay-passive = <0>;
+
+		trips {
+			cpu-little1-hot {
+				temperature = <80000>;
+				hysteresis = <2000>;
+				type = "hot";
+			};
+
+			cpu-little1-alert {
+				temperature = <95000>;
+				hysteresis = <2000>;
+				type = "hot";
+			};
+
+			cpu-little1-crit {
+				temperature = <110000>;
+				hysteresis = <2000>;
+				type = "critical";
+			};
+		};
+	};
+
+	gpu1 {
+		polling-delay = <1000>;
+		polling-delay-passive = <0>;
+
+		trips {
+			gpu1-hot {
+				temperature = <80000>;
+				hysteresis = <2000>;
+				type = "hot";
+			};
+
+			gpu1-alert {
+				temperature = <95000>;
+				hysteresis = <2000>;
+				type = "hot";
+			};
+
+			gpu1-crit {
+				temperature = <110000>;
+				hysteresis = <2000>;
+				type = "critical";
+			};
+		};
+	};
+};

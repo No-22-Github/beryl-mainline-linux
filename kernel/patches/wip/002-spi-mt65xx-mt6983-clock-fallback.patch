@@ -1,0 +1,83 @@
+--- a/drivers/spi/spi-mt65xx.c
++++ b/drivers/spi/spi-mt65xx.c
+@@ -218,6 +218,13 @@
+ 	.enhance_timing = true,
+ 	.dma_ext = true,
+ 	.no_need_unprepare = true,
++};
++
++static const struct mtk_spi_compatible mt6983_compat = {
++	.need_pad_sel = true,
++	.enhance_timing = true,
++	.dma_ext = true,
++	.ipm_design = true,
+ };
+ 
+ static const struct mtk_spi_compatible mt6991_compat = {
+@@ -256,6 +263,9 @@
+ 	{ .compatible = "mediatek,mt6991-spi",
+ 		.data = (void *)&mt6991_compat,
+ 	},
++	{ .compatible = "mediatek,mt6983-spi",
++		.data = (void *)&mt6983_compat,
++	},
+ 	{ .compatible = "mediatek,mt7622-spi",
+ 		.data = (void *)&mt7622_compat,
+ 	},
+@@ -1172,6 +1182,25 @@
+ 	.per_op_freq = true,
+ };
+ 
++/*
++ * beryl/MT6855: the live DT points at clock-provider nodes that no mainline
++ * driver registers, so of_clk_get() returns -EPROBE_DEFER forever.  The
++ * bootloader leaves these clocks running; treat a missing provider like a
++ * missing clock and let the probe fall back to a fixed source rate.
++ */
++static struct clk *mtk_spi_get_clock(struct device *dev, const char *name)
++{
++	struct clk *clk = devm_clk_get_optional(dev, name);
++
++	if (IS_ERR(clk) && PTR_ERR(clk) == -EPROBE_DEFER) {
++		dev_warn(dev, "no provider for %s, continuing without it\n",
++			 name);
++		return NULL;
++	}
++
++	return clk;
++}
++
+ static int mtk_spi_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -1253,16 +1282,16 @@
+ 	else
+ 		dma_set_max_seg_size(dev, SZ_256K);
+ 
+-	mdata->parent_clk = devm_clk_get(dev, "parent-clk");
++	mdata->parent_clk = mtk_spi_get_clock(dev, "parent-clk");
+ 	if (IS_ERR(mdata->parent_clk))
+ 		return dev_err_probe(dev, PTR_ERR(mdata->parent_clk),
+ 				     "failed to get parent-clk\n");
+ 
+-	mdata->sel_clk = devm_clk_get(dev, "sel-clk");
++	mdata->sel_clk = mtk_spi_get_clock(dev, "sel-clk");
+ 	if (IS_ERR(mdata->sel_clk))
+ 		return dev_err_probe(dev, PTR_ERR(mdata->sel_clk), "failed to get sel-clk\n");
+ 
+-	mdata->spi_clk = devm_clk_get(dev, "spi-clk");
++	mdata->spi_clk = mtk_spi_get_clock(dev, "spi-clk");
+ 	if (IS_ERR(mdata->spi_clk))
+ 		return dev_err_probe(dev, PTR_ERR(mdata->spi_clk), "failed to get spi-clk\n");
+ 
+@@ -1285,6 +1314,10 @@
+ 	}
+ 
+ 	mdata->spi_clk_hz = clk_get_rate(mdata->spi_clk);
++	if (!mdata->spi_clk_hz) {
++		dev_warn(dev, "spi-clk rate unknown, assuming 26 MHz\n");
++		mdata->spi_clk_hz = 26000000;
++	}
+ 
+ 	if (mdata->dev_comp->no_need_unprepare) {
+ 		clk_disable(mdata->spi_clk);

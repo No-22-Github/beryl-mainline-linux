@@ -17,6 +17,7 @@
 | 🔴 USB T-PHY 魔数序列 | `0001` → `phy-mtk-tphy.c`：`P2C_FORCE_VBUSVALID`/`SUSPENDM`/DTM1 位 | MT6855 手机产品需要该唤醒序列，否则 MUSB 枚举失败 | 魔数与 downstream 绑定 | 正确的 OTG/PHY 支持（含 TCPC） |
 | 🟡 musb 调试打印 | `0001` → `musb_gadget.c` 的 `dev_info` | 调试残留 | 仅日志噪音 | 删除 |
 | 🔴 i2c 时钟缺失兜底 | `0002` → `i2c-mt65xx.c`：无 main clock 时假设 26 MHz，并加 mt6983 兼容 | 没有 MT6855 时钟驱动，i2c 必须能 probe（电池依赖） | 频率假设；总线速率可能不准 | `clk-mt6855` 后去掉兜底 |
+| 🔴 I2C0 gate 直接写 CLR 寄存器 | `0013-i2c-mt65xx-enable-i2c0-clocks.patch` | MT6855 的 I2C0 gate 在 IMP1，且 MTK SET 寄存器是“关”、CLR 是“开”；没有 clk 驱动 | 硬编码 topckgen/PERAO0 地址；与未来 clk 驱动冲突 | `clk-mt6855` gate provider + DT `clocks` |
 | 🔴 `clk_ignore_unused pd_ignore_unused` | vendor_boot cmdline（`scripts/pack_mainline_images.py`） | 没有 clock/scpsys 驱动，靠 LK 开的时钟 | 掩盖时钟/电源域问题；功耗无法管理 | 时钟/电源域驱动就绪后移除 |
 | 🟡 536 个 `=m` 未构建模块 | `kernel/configs/mt6855_beryl_defconfig` | defconfig 继承了大量选项 | 设备上并不存在这些 .ko，容易误判 | 用 `localmodconfig` 或裁剪成“只留 =y + 明确模块” |
 | 🟡 `firmware_class.path=/vendor/firmware` | 原厂 cmdline | Android 固件布局（WiFi/RTC NVRAM） | 非标准路径 | 迁到 `/lib/firmware` + 打包 |
@@ -79,19 +80,42 @@
 4. **不要把 `usb0` 交给 NM 之外的组件**；否则 USB SSH 会断。
 5. 改内核后**重编 out-of-tree 模块**（WiFi/电池/RTC），并确认 vermagic 一致。
 6. 刷 `userdata` 会清数据；WiFi profile 要在镜像里 bake 好。
-7. 只刷 `boot_a`/`init_boot_a`/`userdata`；**永远不要碰** `lk_a`/`lk_b`/`preloader*`。
+7. 只刷 `boot_a`/`vendor_boot_a`/`dtbo_a`/`init_boot_a`/`userdata`；**永远不要碰** `lk_a`/`lk_b`/`preloader*`/`vbmeta`。
 8. 换机器/重建 volume 时，先跑 `scripts/prepare_kernel_tree.sh`（`build_kernel.sh` 会 preflight 检查，缺补丁会直接报错）。
 9. 改 rootfs 时保留 `rm /.dockerenv`、udev 规则、gadget 单元，否则 systemd/网络会退化。
+10. **DTB 不随 `boot_a` 更新**：改触摸/按键/cpufreq 等 DT 配置后，必须用
+    `scripts/dtb/build-flashables.sh` 重建并刷 `vendor_boot_a`/`dtbo_a`。
+11. 触摸依赖 MT6369 VTP（`mt6369_vtp`）和 WMT 初始化的 PMIF；不要单独卸载
+    `wmt_drv`，也不要删 `softdep`。
+12. **不要**为了背光强制开 DISP/DSI gate；已实测会破坏 LK 的 live 画面。
+13. 显示仍是 `simpledrm`；关屏用 `beryl-screen off`，不要期待
+    `/sys/class/backlight`。
 
-## 7. 退出条件（什么时候可以删掉这些 hack）
+## 7. 触摸 / 按键 / cpufreq / scpsys（2026-12-11）
+
+| 项 | 位置 | 为什么 | 风险 | 正规做法 |
+| --- | --- | --- | --- | --- |
+| 🟡 MT6369 VTP regulator 走 PMIF | `drivers/mt6369_vtp/`：SPMI SID 5，EN `0x1c15`，VOSEL `0x1da5`，3.0 V | 没有 mainline SPMI/regulator；触摸 `vtouch-supply` 需要 3.0 V | 依赖 `wmt_drv` 先初始化 PMIF；always-on，不能调压 | SPMI controller + MT6369 MFD/regulator |
+| 🟡 MT6363 按键 25 ms 轮询 | `drivers/mt6363_keys/`：PMIF SID 4，TOPSTATUS `0x1e` | vendor 的 PMIC 按键是 IRQ 驱动（release_irq）；mainline 没有 MT6363 key 驱动 | 轮询唤醒；极短按可能丢；debounce 固定 | MT6363 MFD + key IRQ 驱动 |
+| 🟡 `softdep ... pre: wmt_drv` | `mt6363_keys`/`mt6369_vtp`/`mt6685_rtc` | PMIF 由 WMT 初始化 | 加载顺序脆弱 | SPMI controller 后去掉 |
+| 🟡 触摸 X 轴板级校准 | `focaltech,x-max = <1057>` + 驱动 `ft3519_cal_x()` | 传感器有效 X 约 1057，panel 是 1080；不拉伸边缘不可用 | 板级常量；Y 未校准；换屏需重测 | panel geometry / DT 校准；必要时用户态校准 |
+| 🟡 Shared GPIO proxy | defconfig `CONFIG_GPIO_SHARED_PROXY=y` | vendor `focaltech,reset-gpio` 和标准 `reset-gpios` 同时占用 GPIO3/22；panel `led-en-gpios` 也参与 | 双占用被 proxy 掩盖；行为依赖 vendor 属性 | 干净 DT，单一 owner；修 panel/touch pinctrl |
+| 🟡 软件关屏 | `rootfs/debian13/usr/local/sbin/beryl-screen` | 没有 panel/backlight；只能清 framebuffer + 解绑 fbcon | 不是面板断电；其他写屏会复现；无亮度 | panel/backlight + KMS |
+| 🟡 USB role 启动报 `none` | `0017/0018` + `fragments/usb-otg` | MUSB glue 只设 PHY，没有真正设 role switch；Android 语义与 mainline 不同 | host 需手动切；role 状态不可信 | TCPC/OTG 完整驱动 + 标准 role switch |
+| 🔴 运行时 DTB 由重建 dtbo/vendor_boot 提供 | `scripts/dtb/` | stock dtbo 是 MTK 签名表；重建后 unsigned，依赖 LK-patched unlock | dtbo 错会 bootloop；必须保留 stock 备份 | 干净 DTS + 标准 boot flow |
+| 🔴 不要强制开 DISP/DSI gate | `kernel/patches/wip/0003-...-enable-disp-gates.patch` | 曾为背光尝试直接开 gate | 会把 LK 的 live DSI 画面打成绿色条纹，甚至硬挂 | 等 DSC/KMS；不要用于生产 |
+| 🟡 `=m` 模块噪声仍在 | `kernel/configs/mt6855_beryl_defconfig` | 继承 base 配置 | 设备上没有这些 .ko，容易误判 | `localmodconfig` / 裁剪 |
+
+## 8. 退出条件（什么时候可以删掉这些 hack）
 
 | 前置里程碑 | 可以移除 |
 | --- | --- |
-| `clk-mt6855` 核心时钟树 | `clk_ignore_unused`、i2c 26 MHz 兜底 |
-| `mt6855-scpsys` | `pd_ignore_unused`、部分直写电源域 |
-| SPMI controller + MT6685 MFD | RTC 的 PMIF 直写与 `softdep`、WMT 的部分 SPMI 直写 |
-| 干净 DTS + vendor_boot 构建 | 原厂 DTB、framebuffer `nomap` 硬编码（改 DRM） |
-| `mediatek-drm` + panel | `simpledrm` 依赖、`nomap` 保留区 |
-| TCPC/OTG 驱动 | T-PHY 魔数序列（改为标准 OTG） |
+| `clk-mt6855` 核心时钟树 | `clk_ignore_unused`、i2c 26 MHz 兜底、I2C0 CLR gate 直写 |
+| `mt6855-scpsys` 完整域 | `pd_ignore_unused`、部分直写电源域 |
+| SPMI controller + MT6685/6369 MFD | RTC 的 PMIF 直写与 `softdep`、`mt6369_vtp`、WMT 的部分 SPMI 直写 |
+| MT6363 MFD + key IRQ | `mt6363_keys` 轮询与 `softdep` |
+| 干净 DTS + vendor_boot 构建 | 原厂 DTB、framebuffer `nomap` 硬编码（改 DRM）、shared GPIO proxy |
+| `mediatek-drm` + panel + DSC | `simpledrm` 依赖、`nomap` 保留区、软件关屏、触摸 x-max 校准 |
+| TCPC/OTG 驱动 | T-PHY 魔数序列、MUSB role 兜底（改为标准 OTG） |
 | syscon-reboot-mode 驱动 | `/dev/mem` 写 TOPRGU |
 | 上游化 WiFi/BT 驱动 | `mtk_wifi_shim`、vendor Kbuild 参数、改名部署 |

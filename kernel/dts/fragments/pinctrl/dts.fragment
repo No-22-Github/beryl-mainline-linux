@@ -1,0 +1,33 @@
+/*
+ * Mainline paris EINT is part of the pinctrl node: mtk_build_eint() treats
+ * every reg entry after the nbase_names pin bases as an EINT bank and takes
+ * the chained IRQ from "interrupts" on the same node.
+ *
+ * The live DT already carries the four EINT bases in apirq@11e60000, but
+ * that node uses the vendor binding (mediatek,mt6983-eint) and mainline has
+ * no separate EINT platform driver.  Re-declare the bases on &pio, in the
+ * W,E,S,C order that matches instance 0..3 in eint_pins_mt6855[].
+ *
+ * Bases: W 0x11e60000 (inst 0), E 0x11ce0000 (1), S 0x11de0000 (2),
+ *        C 0x1c01e000 (3).  SPI 239, level high (IRQ_TYPE_LEVEL_HIGH = 4).
+ */
+&pio {
+	reg = <0x00 0x10005000 0x00 0x1000>,
+	      <0x00 0x11b00000 0x00 0x1000>,
+	      <0x00 0x11b10000 0x00 0x1000>,
+	      <0x00 0x11c40000 0x00 0x1000>,
+	      <0x00 0x11d10000 0x00 0x1000>,
+	      <0x00 0x11d30000 0x00 0x1000>,
+	      <0x00 0x11e30000 0x00 0x1000>,
+	      <0x00 0x11eb0000 0x00 0x1000>,
+	      <0x00 0x11ec0000 0x00 0x1000>,
+	      <0x00 0x11e60000 0x00 0x1000>,
+	      <0x00 0x11ce0000 0x00 0x1000>,
+	      <0x00 0x11de0000 0x00 0x1000>,
+	      <0x00 0x1c01e000 0x00 0x1000>;
+	reg-names = "gpio", "iocfg_lb", "iocfg_lm", "iocfg_rb",
+		    "iocfg_bl", "iocfg_bm", "iocfg_lt", "iocfg_rm",
+		    "iocfg_rt",
+		    "eint-w", "eint-e", "eint-s", "eint-c";
+	interrupts = <0x00 0xef 0x04 0x00>;
+};

@@ -1,0 +1,38 @@
+--- a/drivers/input/touchscreen/Kconfig
++++ b/drivers/input/touchscreen/Kconfig
+@@ -428,7 +428,25 @@
+ 
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called goodix_berlin_spi.
++
++config TOUCHSCREEN_GOODIX_GT9896S
++	tristate "Goodix GT9896S (Yellowstone-S) SPI touchscreen"
++	depends on SPI_MASTER
++	depends on OF
++	help
++	  Say Y here if you have a Goodix GT9896S touch controller
++	  connected to your system via SPI.  This is the controller used on
++	  the Xiaomi Redmi Note 14 5G / POCO M7 Pro 5G (MediaTek MT6855
++	  "beryl") and on several other MediaTek Android devices.
++
++	  The touch controller is bootstrapped and driven by the kernel; the
++	  vendor config blob in the IC flash is used as-is.
++
++	  If unsure, say N.
+ 
++	  To compile this driver as a module, choose M here: the module
++	  will be called goodix-gt9896s.
++
+ config TOUCHSCREEN_HIDEEP
+ 	tristate "HiDeep Touch IC"
+ 	depends on I2C
+--- a/drivers/input/touchscreen/Makefile
++++ b/drivers/input/touchscreen/Makefile
+@@ -48,6 +48,7 @@
+ obj-$(CONFIG_TOUCHSCREEN_GOODIX_BERLIN_CORE)	+= goodix_berlin_core.o
+ obj-$(CONFIG_TOUCHSCREEN_GOODIX_BERLIN_I2C)	+= goodix_berlin_i2c.o
+ obj-$(CONFIG_TOUCHSCREEN_GOODIX_BERLIN_SPI)	+= goodix_berlin_spi.o
++obj-$(CONFIG_TOUCHSCREEN_GOODIX_GT9896S)	+= goodix-gt9896s.o
+ obj-$(CONFIG_TOUCHSCREEN_HIDEEP)	+= hideep.o
+ obj-$(CONFIG_TOUCHSCREEN_HIMAX_HX852X)	+= himax_hx852x.o
+ obj-$(CONFIG_TOUCHSCREEN_HYNITRON_CSTXXX)	+= hynitron_cstxxx.o

@@ -1,0 +1,105 @@
+/*
+ * FocalTech FT3519T touchscreen on MT6855 "beryl" (Redmi Note 14 5G).
+ *
+ * The live vendor DT (kernel/dts/live_mt6855_beryl.dts) already has:
+ *   i2c0: i2c@11ed0000 -> focaltech@38
+ *     compatible          = "focaltech,fts"
+ *     reg                 = <0x38>
+ *     interrupt-parent    = <&pio>
+ *     interrupts          = <22 2>
+ *     focaltech,reset-gpio= <&pio 3 1>
+ *     focaltech,max-touch-number = <10>
+ *     focaltech,display-coords   = <0 0 0x437f 0x95ff>
+ *
+ * This fragment only switches the compatible to the mainline driver name
+ * and adds the standard reset-gpios/pinctrl properties.  Keep the vendor
+ * properties: they are inert for mainline and document the panel setup.
+ *
+ * Pinctrl values come from the vendor mt6855-pinfunc.h:
+ *   PINMUX_GPIO22__FUNC_GPIO22 = MTK_PIN_NO(22) | 0 = (22 << 8) | 0 = 0x1600
+ *   PINMUX_GPIO3__FUNC_GPIO3   = MTK_PIN_NO(3)  | 0 = (3  << 8) | 0 = 0x0300
+ *
+ * MT6855 has no dedicated EINT pinmux function for these pins: EINT mode is
+ * the GPIO function (0) with input enabled, and the pio EINT block (hwirq 22,
+ * selected by "interrupts = <22 2>") routes the signal.  Do not drive the INT
+ * pin: the vendor ts_active state uses output-low, which is a copy/paste bug
+ * from the Synaptics panel and would fight the controller.
+ *
+ * GPIO22 is also VBUSVALID (function 5) on MT6855.  The touch INT owns it on
+ * this board; USB OTG detection must not claim this pin.
+ *
+ * The pinctrl child node names ("pins-irq"/"pins-rst") match mainline MTK
+ * examples; the mainline parser only requires a child node with a "pinmux"
+ * property.  If the ported mt6855 pinctrl driver expects the vendor
+ * "pins_cmd_dat" name instead, only the child node name changes, not the
+ * numeric values.
+ */
+
+&{/} {
+	mt6369_vtp_reg: regulator-vtp {
+		compatible = "mediatek,mt6369-vtp";
+		regulator-name = "vtp";
+		regulator-min-microvolt = <3000000>;
+		regulator-max-microvolt = <3000000>;
+		regulator-always-on;
+	};
+};
+
+&i2c0 {
+	focaltech@38 {
+		compatible = "focaltech,ft3519";
+		reg = <0x38>;
+
+		interrupt-parent = <&pio>;
+		interrupts = <22 2>;	/* EINT22, IRQ_TYPE_EDGE_FALLING */
+
+		/* 1 = GPIO_ACTIVE_LOW (vendor focaltech,reset-gpio flag) */
+		reset-gpios = <&pio 3 1>;
+		/* Measured active touch width; driver stretches it to 1080. */
+		focaltech,x-max = <1057>;
+		/*
+		 * MT6369 VTP is a real regulator now (mediatek,mt6369-vtp,
+		 * declared below).  The i2c client defers until it registers,
+		 * then enables the 3.0 V rail.
+		 */
+		vtouch-supply = <&mt6369_vtp_reg>;
+
+		pinctrl-names = "default", "sleep";
+		pinctrl-0 = <&ft3519_int_default &ft3519_reset_default>;
+		pinctrl-1 = <&ft3519_int_sleep &ft3519_reset_sleep>;
+
+		status = "okay";
+	};
+};
+
+&pio {
+	ft3519_int_default: ft3519-int-default {
+		pins-irq {
+			pinmux = <0x1600>;	/* GPIO22 func 0, EINT input */
+			input-enable;
+			bias-pull-up;
+		};
+	};
+
+	ft3519_reset_default: ft3519-reset-default {
+		pins-rst {
+			pinmux = <0x0300>;	/* GPIO3 func 0 */
+			output-high;		/* RESET_N deasserted (active low) */
+		};
+	};
+
+	ft3519_int_sleep: ft3519-int-sleep {
+		pins-irq {
+			pinmux = <0x1600>;	/* GPIO22 func 0, EINT input */
+			input-enable;
+			bias-pull-up;
+		};
+	};
+
+	ft3519_reset_sleep: ft3519-reset-sleep {
+		pins-rst {
+			pinmux = <0x0300>;	/* GPIO3 func 0 */
+			output-high;
+		};
+	};
+};

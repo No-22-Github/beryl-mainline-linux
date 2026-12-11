@@ -1,0 +1,61 @@
+/*
+ * DSI PHY + panel bring-up fragments for the live vendor DTB
+ * (kernel/dts/live_mt6855_beryl.dts).  Only dsi0/panel nodes are touched; mmsys,
+ * ovl, rdma, dsc_wrap etc. belong to the KMS agent.
+ */
+
+/*
+ * MIPI TX PHY: keep the vendor compatible as a fallback but make the
+ * mainline "mediatek,mt6855-mipi-tx" the primary match so
+ * phy-mtk-mipi-dsi.c picks up mt6855_mipitx_data.
+ */
+&mipi_tx_config0 {
+	compatible = "mediatek,mt6855-mipi-tx", "mediatek,mipi_tx_config0";
+};
+
+&dsi0 {
+	status = "okay";
+};
+
+/*
+ * Active panel.  The vendor node is:
+ *   panel1@0 {
+ *       compatible = "dsi_panel_o17_38_0c_0a_fhdp_vdo,lcm";
+ *       reg = <0>;
+ *       reset-gpios = <&pio 95 0>;
+ *       vddi-gpios = <&pio 162 0>;
+ *       vci-gpios = <&pio 183 0>;
+ *       mi,esd-err-irq-gpio = <&pio 12 0x2002>;
+ *       port { endpoint { remote-endpoint = <&...>; }; };
+ *   };
+ *
+ * reset/vddi/vci-gpios are inherited unchanged.  led-en-gpios is added:
+ * LCM_LED_EN is GPIO161 and was only driven by the vendor mtkfb pinctrl
+ * state "lcm_led_en1_gpio" (live-fdt.dts:3978-3987), which no mainline
+ * driver applies.  Without it the panel stays dark.
+ *
+ * xiaomi,lk-handover: LK has already initialized the panel and its DSI
+ * stream is live.  prepare() then skips the reset pulse, the rail writes
+ * and the whole 85-command init sequence, and disable()/unprepare() send
+ * no display-off/sleep DCS and do not touch reset/VCI/LED; only the DCS
+ * backlight device is used.  The advertised mode is 1080x2400@60 with the
+ * 120 Hz blanking (htotal 1260, vtotal 2432, clock 183859 kHz ->
+ * 1.103 Gbit/s/lane).
+ *
+ * No power-supply/regulator properties are added: VDDI and VCI are GPIO
+ * switches on this board, not regulators.
+ */
+&{/soc/dsi@14017000/panel1@0} {
+	compatible = "xiaomi,o17-38-0c-0a", "dsi_panel_o17_38_0c_0a_fhdp_vdo,lcm";
+	led-en-gpios = <&pio 161 0>;
+	xiaomi,lk-handover;
+	status = "okay";
+};
+
+/*
+ * Vendor fallback/alternate panel (o17_null) on VC 1: disable it so the
+ * DSI core does not create a second mipi_dsi_device.
+ */
+&{/soc/dsi@14017000/panel2@0} {
+	status = "disabled";
+};

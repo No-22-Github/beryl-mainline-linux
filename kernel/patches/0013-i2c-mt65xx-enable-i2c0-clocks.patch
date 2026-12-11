@@ -1,0 +1,78 @@
+--- a/drivers/i2c/busses/i2c-mt65xx.c
++++ b/drivers/i2c/busses/i2c-mt65xx.c
+@@ -1381,6 +1381,65 @@
+ 	i2c_parse_fw_timings(i2c->dev, &i2c->timing_info, true);
+ 
+ 	return 0;
++}
++
++/*
++ * beryl/MT6855: mainline has no clock/reset driver for this SoC yet.  The
++ * bootloader leaves I2C5 running but gates I2C0, so the I2C0 register block
++ * at 0x11ed0000 reads back as zero and every transfer times out.  Recreate
++ * the vendor CCF enable path with the SET/CLR registers (write 1 to act),
++ * which leaves unrelated bits untouched and is idempotent:
++ *
++ *   clk26m -> tck_26m_mx9_ck -> i2c_sel -> i2c_ck -> IMP1 gate bit 0
++ *
++ * i2c_sel is topckgen CLK_CFG_7: bit 7 is the mux pdn gate and bits[1:0]
++ * select the parent (0 = tck_26m_mx9_ck, matching the 26 MHz fallback the
++ * probe uses below).  "dma" is the shared pericfg_ao APDMA gate (bit 28).
++ */
++static void mtk_i2c_mt6855_beryl_enable_i2c0(struct platform_device *pdev)
++{
++	struct resource *res;
++	void __iomem *topckgen, *pericfg, *imp1;
++	u32 val;
++
++	/* Both the beryl root compatible and the stock "mediatek,MT6855". */
++	if (!of_machine_is_compatible("xiaomi,beryl") &&
++	    !of_machine_is_compatible("mediatek,mt6855") &&
++	    !of_machine_is_compatible("mediatek,MT6855"))
++		return;
++
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (!res || res->start != 0x11ed0000)
++		return;
++
++	topckgen = devm_ioremap(&pdev->dev, 0x10000000, 0x1000);
++	pericfg = devm_ioremap(&pdev->dev, 0x11036000, 0x1000);
++	imp1 = devm_ioremap(&pdev->dev, 0x11ed5000, 0x1000);
++	if (!topckgen || !pericfg || !imp1) {
++		dev_warn(&pdev->dev, "i2c0: cannot map clock registers\n");
++		return;
++	}
++
++	/* topckgen CLK_CFG_7: parent 0 (26 MHz), clear pdn (bit 7) */
++	val = readl(topckgen + 0x0080);
++	if (val & (BIT(7) | BIT(1) | BIT(0))) {
++		writel(BIT(7) | BIT(1) | BIT(0), topckgen + 0x0088);
++		writel(BIT(28), topckgen + 0x0004);
++	}
++
++	/* pericfg_ao: clear the APDMA gate (bit 28) */
++	if (readl(pericfg + 0x0010) & BIT(28))
++		writel(BIT(28), pericfg + 0x002c);
++
++	/* imp_iic_wrap1: clear the I2C0 gate (bit 0) */
++	if (readl(imp1 + 0x0e00) & BIT(0))
++		writel(BIT(0), imp1 + 0x0e04);
++
++	udelay(10);
++
++	val = readl(imp1 + 0x0e00);
++	if (val & BIT(0))
++		dev_warn(&pdev->dev, "i2c0: IMP gate still set (0x%08x)\n", val);
+ }
+ 
+ static int mtk_i2c_probe(struct platform_device *pdev)
+@@ -1435,6 +1494,9 @@
+ 	for (i = 0; i < I2C_MT65XX_CLK_MAX; i++)
+ 		i2c->clocks[i].id = i2c_mt65xx_clk_ids[i];
+ 
++	/* beryl/MT6855: no clk driver, so enable the I2C0 chain by hand. */
++	mtk_i2c_mt6855_beryl_enable_i2c0(pdev);
++
+ 	/* Get clocks one by one, some may be optional */
+ 	i2c->clocks[I2C_MT65XX_CLK_MAIN].clk = devm_clk_get(&pdev->dev, "main");
+ 	if (IS_ERR(i2c->clocks[I2C_MT65XX_CLK_MAIN].clk)) {

@@ -1,0 +1,17 @@
+--- a/drivers/cpufreq/cpufreq-dt-platdev.c
++++ b/drivers/cpufreq/cpufreq-dt-platdev.c
+@@ -144,6 +144,14 @@
+ 	{ .compatible = "mediatek,mt8186", },
+ 	{ .compatible = "mediatek,mt8365", },
+ 	{ .compatible = "mediatek,mt8516", },
++	/*
++	 * MT6855 has CPU operating-points-v2 tables for documentation and
++	 * board caps, but its frequency table comes from the cpufreq-hw
++	 * CSRAM LUT.  Do not let the generic cpufreq-dt driver claim the
++	 * CPUs if a clock provider appears later.
++	 */
++	{ .compatible = "mediatek,MT6855", },
++	{ .compatible = "mediatek,mt6855", },
+ 
+ 	{ .compatible = "nvidia,tegra20", },
+ 	{ .compatible = "nvidia,tegra30", },
