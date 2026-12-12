@@ -152,6 +152,17 @@ open -W -a /tmp/camshot/CamShot.app --args /Users/no22/Desktop/photo.jpg
   否则 DDIC 保留 90 FFC/trim，60 Hz init 清不掉，会花屏。
 - `DRM DPMS` 仍不可用：Orbital 用 linuxfb，没有 DRM master；关屏走
   `bl_power`。
+- Orbital 息屏后由 **触摸 evdev 唤醒**（Settings → Wake on touch，
+  `display/wakeOnTouch`）；电源键短按也切换屏幕，长按由 logind 关机
+  （`/etc/systemd/logind.conf.d/10-beryl-power.conf`）。
+- 横屏是**手动**模式：`beryl-screen orbital landscape`（或
+  `landscape-inverted`），或首页右滑侧栏里的 **Rotate** 项
+  （Portrait → Landscape → Landscape -90 循环，写入 `display/orientation`
+  后 Exit 42 重启）。Qt linuxfb 没有 rotation，Orbital 旋转 `contentItem`
+  实现整场景旋转；竖屏继续用标准 Drawer，横屏改用场景内自绘侧栏（标准
+  Drawer 是 Popup，旋转后坐标错位）。自动旋转需要加速度计，而传感器在 SCP
+  sensor hub 后面，主线缺 MT6855 SCP/sensorhub，暂不可用（见
+  `docs/TECH_DEBT.md` §7）。
 - `simpledrm` 仍注册为 fb1 作为回退，mediatek-drm 绑定时会接管 fb0。
 - `mtk_dsi` 在 DSC 下仍保留 LK handover/VM 写路径给 fallback 用，不要删。
 - PPS 用标准 helper 发 128 字节（vendor 只发 89），已实测可用。

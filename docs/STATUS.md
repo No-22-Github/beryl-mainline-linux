@@ -38,8 +38,9 @@ cpufreq、温度传感器都工作；`mediatek-drm` KMS **route 2（DSC，60 Hz�
 | 控制台显示 | ✅ | KMS route 2 DSC：`mediatek-drm` + `mediatekdrmfb`，1080×2400@60，DSC 8bpp（OVL0→DSC0→DSI0）；`simpledrm` 仍注册为 fb1 作为回退 |
 | KMS/DRM (OVL0→DSC0→DSI0) | ✅ | `card0-DSI-1` connected/enabled；OVL0 4 层、DSC0 encoder、DSI0 burst 模式；fixed-clock 桩、无 IOMMU/CMDQ；详见 §3.2 |
 | 硬件背光 / 亮度 | ✅ | DCS `0x51/0x53`；KMS 下由 panel 驱动直接发 DCS，handover 模式仍可用；`/sys/class/backlight/o17-38-0c-0a`（0..4095，最小 16）；`bl_power` 真关屏/唤醒 |
-| Orbital | ✅ | `linuxfb` + `QT_QUICK_BACKEND=software`，KMS `mediatekdrmfb`；触摸和软键盘可用；DPMS 不可用（fbdev 客户端没有 DRM master），screen off 走 backlight |
-| 软件关屏 | ✅ | `beryl-screen off/on/orbital`；有背光时用 `bl_power` / Orbital 的 screen off 做真 DCS 关屏 |
+| Orbital | ✅ | `linuxfb` + `QT_QUICK_BACKEND=software`，KMS `mediatekdrmfb`；触摸和软键盘可用；**触摸亮屏**（Settings → Wake on touch，`display/wakeOnTouch`）；横屏场景旋转（`beryl-screen orbital landscape`）；DPMS 不可用（fbdev 客户端没有 DRM master），screen off 走 backlight |
+| 软件关屏 | ✅ | `beryl-screen off/on/orbital`；有背光时用 `bl_power` / Orbital 的 screen off 做真 DCS 关屏；Orbital 息屏后触摸/电源键短按唤醒，长按电源键关机 |
+| 横屏 / 自动旋转 | 🚧 | 横屏布局已在真机验证（整场景旋转 90°，一屏完整，无滚动）；**自动旋转**依赖加速度计，当前被 SCP sensor hub 阻塞，见 §4 传感器 |
 
 ## 3. 部分可用 / 有前提
 
@@ -105,7 +106,7 @@ PPS 通过 mainline `drm_dsc_pps_payload_pack()` 生成，与 vendor 89 字节
 | GPU (PowerVR BXM-8-256) | ⛔ | BVNC `35.3.408.101`；上游 `drm/imagination` 需要未公开的 `powervr/rogue_35.3.408.101_v1.fw`；OTA 里的 `rgx.fw` 是闭源 DDK 25.1 格式，FWIF ABI 不兼容。公开 vendor DDK KM 移植是数周–数月工程，已暂停 |
 | 蓝牙 | ❌ | `btif_drv` 已有，缺 HCI（`stpbt`/`hci_mtk`）+ BT 固件 |
 | 音频（扬声器/听筒/耳机/麦克风） | ❌ | 缺 ASoC machine/codec、MT6369 accdet |
-| 传感器（加速度/陀螺/磁力/光感/距离） | ❌ | 型号和总线未确认 |
+| 传感器（加速度/陀螺/磁力/光感/距离） | ❌ | 不在 AP i2c 上：位于 SCP sensor hub 的 `i2c@14024000`（SCP 固件内含 `lsm6dsvxx`/`bmi2xy` + `qmc6308`/`mmc5603` 驱动）；AP 侧只有厂商 `sensorhub.ko`（6.12 GKI），主线没有 MT6855 SCP remoteproc/sensorhub |
 | GNSS | ❌ | 缺 CONNSYS GNSS 通道 + `drivers/gnss` 适配 |
 | 红外 | ❌ | SPI7 `ir,ir_spi`；缺 `spi-mt65xx` MT6855 支持、pinctrl、DT |
 | 摄像头 | ❌ | imgsys/isp + sensor/EEPROM/AF，工程量大 |
@@ -293,12 +294,28 @@ for z in /sys/class/thermal/thermal_zone*; do echo "$(cat $z/type) $(cat $z/temp
 ### 6.5 Orbital
 
 ```sh
-beryl-screen orbital
-# 或手动：
+beryl-screen orbital                  # portrait
+beryl-screen orbital landscape        # whole scene rotated +90°
+beryl-screen orbital landscape-inverted
+# 或手动（方向从 /etc/orbital/Orbital.conf 的 display/orientation 读取）：
 cd /opt/orbital
-setsid ./run-orbital.sh --scale 2.2 --touch-input-path /dev/input/event2 \
-  >/tmp/orbital.log 2>&1 < /dev/null &
+setsid ./run-orbital.sh --scale 2.2 \
+  --touch-input-path /dev/input/event2 >/tmp/orbital.log 2>&1 < /dev/null &
 ```
+
+- 方向也可以在首页右滑侧栏里切换：**Drawer → Rotate**，按
+  `Portrait → Landscape → Landscape -90` 循环；选择写入
+  `display/orientation`，然后 Orbital 以 Exit 42 重启生效。竖屏用标准
+  `Drawer`，横屏用场景内的自绘侧栏（标准 Drawer 是 Popup，在旋转场景里
+  坐标会错位）。
+- 触摸亮屏在 Settings → "Wake on touch" 控制；持久化键是
+  `/etc/orbital/Orbital.conf` 的 `display/wakeOnTouch`。Orbital 直接监听
+  触摸 evdev（`ORBITAL_TOUCH_INPUT_PATH`），面板 `bl_power=1` 时触摸控制器
+  仍在出事件，所以不依赖按键。
+- Qt 6.8 的 linuxfb 插件**没有** rotation 参数；横屏由 Orbital 自己把
+  `window.contentItem` 尺寸交换并旋转 90°（连同 Overlay/Popup 一起），
+  窗口尺寸变化时会重新应用（`onWidthChanged`/`onHeightChanged`）。
+- 自动旋转需要加速度计；传感器在 SCP 固件后面，见 §4。横屏目前是手动模式。
 
 不要给 Orbital 绑核：它的 CPU 页面按 per-CPU 读取，`taskset` 会让它只看到
 部分核心。
