@@ -11,6 +11,45 @@ set -u
 
 BL=/sys/class/backlight/o17-38-0c-0a
 
+# Resolve input devices by name instead of by event number: udev numbering
+# changes when drivers probe in a different order, and the PMIC keys (POWER,
+# VOL-UP) are on event1 while VOL-DOWN is on the AP keypad controller (event0).
+input_event_by_name() {
+	for e in /sys/class/input/event*; do
+		[ -r "$e/device/name" ] || continue
+		[ "$(cat "$e/device/name" 2>/dev/null)" = "$1" ] || continue
+		printf '/dev/input/%s\n' "${e##*/}"
+		return 0
+	done
+	return 1
+}
+
+PMIC_KEYS=$(input_event_by_name mt6363-pmic-keys) || PMIC_KEYS=/dev/input/event1
+KPD_KEYS=$(input_event_by_name mtk-kpd) || KPD_KEYS=/dev/input/event0
+TOUCH=$(input_event_by_name "FocalTech FT3519 Touchscreen") || TOUCH=/dev/input/event2
+if [ "$KPD_KEYS" = "$PMIC_KEYS" ]; then
+	VOLUME_KEYS=$PMIC_KEYS
+else
+	VOLUME_KEYS="$KPD_KEYS,$PMIC_KEYS"
+fi
+
+# Persist the scene orientation in Orbital's own settings file.  The app
+# reads display/orientation at startup and the Drawer "Rotate" button writes
+# the same key; changing it always goes through the launcher's exit-42
+# restart loop.
+set_orbital_orientation() {
+	cfg=/etc/orbital/Orbital.conf
+	mkdir -p /etc/orbital 2>/dev/null || true
+	[ -e "$cfg" ] || : > "$cfg"
+	if grep -q '^orientation=' "$cfg" 2>/dev/null; then
+		sed -i "s/^orientation=.*/orientation=$1/" "$cfg"
+	elif grep -q '^\[display\]' "$cfg" 2>/dev/null; then
+		sed -i "/^\[display\]/a orientation=$1" "$cfg"
+	else
+		printf '[display]\norientation=%s\n' "$1" >> "$cfg"
+	fi
+}
+
 case "${1:-}" in
 off)
 	systemctl stop beryl-console.service getty@tty1.service 2>/dev/null
@@ -27,15 +66,34 @@ on)
 	systemctl start getty@tty1.service 2>/dev/null
 	;;
 orbital)
+	ORIENT=${2:-}
+	if [ -n "$ORIENT" ]; then
+		case "$ORIENT" in
+		portrait|landscape|landscape-inverted) ;;
+		*)
+			echo "usage: $0 orbital [portrait|landscape|landscape-inverted]" >&2
+			exit 2
+			;;
+		esac
+		set_orbital_orientation "$ORIENT"
+	fi
 	[ -w "$BL/bl_power" ] && echo 0 > "$BL/bl_power" 2>/dev/null
 	echo 0 > /sys/class/graphics/fb0/blank 2>/dev/null
 	echo 1 > /sys/class/vtconsole/vtcon1/bind 2>/dev/null
+	pkill -x Orbital 2>/dev/null
 	cd /opt/orbital || exit 1
-	setsid ./run-orbital.sh --scale 2.2 --touch-input-path /dev/input/event2 \
+	# POWER is on the PMIC key device, not event0; Orbital toggles the
+	# panel on a short press.  logind is configured to ignore short presses
+	# (HandlePowerKey=ignore) and to power off on a long press.
+	# The saved scene orientation is applied by the app (Qt linuxfb has no
+	# rotation): landscape rotates the whole scene in the portrait framebuffer.
+	setsid ./run-orbital.sh --scale 2.2 \
+		--touch-input-path "$TOUCH" \
+		--power-key-path "$PMIC_KEYS" --volume-key-path "$VOLUME_KEYS" \
 		>/tmp/orbital.log 2>&1 < /dev/null &
 	;;
 *)
-	echo "usage: $0 {off|on|orbital}" >&2
+	echo "usage: $0 {off|on|orbital [portrait|landscape|landscape-inverted]}" >&2
 	exit 2
 	;;
 esac
