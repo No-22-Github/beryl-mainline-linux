@@ -203,7 +203,7 @@ docker info
 docker run --rm -p 8080:80 nginx     # bridge + NAT smoke test
 zramctl; free -h                     # zram0 swap (min(ram/2, 4G), zstd)
 busybox hwclock -u -r                # MT6685 hardware RTC
-beryl-screen orbital                 # start Orbital on simpledrm (touch on event2)
+beryl-screen orbital [portrait|landscape]  # start Orbital on the KMS framebuffer
 beryl-screen off                     # software screen off (AMOLED black pixels)
 reboot-fastboot                      # reboot to fastboot (TOPRGU boot-mode)
 ```
@@ -216,3 +216,16 @@ reachable over USB; connect once with `nmcli` as above.
 The USB CDC-ECM gadget is created by `beryl-usb-gadget.service` before
 NetworkManager starts, so `usb0` is a normal NM-managed interface
 (`/etc/udev/rules.d/99-beryl-usb0.rules` keeps NM from ignoring gadget netdevs).
+
+## Touch debugging
+
+The repository and image intentionally ship no GUI test panel.  Recommended
+on-device tools instead:
+
+- `evtest` (Debian package `evtest`) — raw MT-B slots, coordinates and
+  pressure; the touchscreen is the `FocalTech FT3519 Touchscreen` device.
+- `libinput-tools` — `libinput debug-events` for the same events after
+  libinput processing.
+- For a 1:1 pixel check, a small Qt 6 app on the same `linuxfb` +
+  `evdevtouch` stack as Orbital (scale 1.0) works well; that is a local
+  debugging aid and is not part of this repository or the image.
