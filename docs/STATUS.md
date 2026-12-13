@@ -10,7 +10,8 @@
 
 这台机器现在可以当一台**无 Android、纯主线内核的 Debian 小主机**使用：
 systemd、USB SSH、Wi-Fi STA、Docker、RTC/看门狗/zram/NTP、触摸、按键、
-cpufreq、温度传感器、**SCP 传感器（加速度/陀螺仪/磁力计/指南针/环境光）**
+cpufreq、温度传感器、**SCP 传感器（加速度/陀螺仪/磁力计/指南针/环境光）**、
+**microSD/TF 卡槽（UHS-I SDR104）**、**TTY 软键盘（Buffyboard）与登录屏**
 都工作；`mediatek-drm` KMS **route 2（DSC，60 Hz）**
 已经点亮，Orbital 跑在 `mediatekdrmfb` 上。
 
@@ -42,7 +43,9 @@ cpufreq、温度传感器、**SCP 传感器（加速度/陀螺仪/磁力计/指�
 | 硬件背光 / 亮度 | ✅ | DCS `0x51/0x53`；KMS 下由 panel 驱动直接发 DCS，handover 模式仍可用；`/sys/class/backlight/o17-38-0c-0a`（0..4095，最小 16）；`bl_power` 真关屏/唤醒 |
 | Orbital | ✅ | `linuxfb` + `QT_QUICK_BACKEND=software`，KMS `mediatekdrmfb`；触摸和软键盘可用；**触摸亮屏**（Settings → Wake on touch，`display/wakeOnTouch`）；横屏场景旋转（`beryl-screen orbital landscape`）；DPMS 不可用（fbdev 客户端没有 DRM master），screen off 走 backlight |
 | 软件关屏 | ✅ | `beryl-screen off/on/orbital`；有背光时用 `bl_power` / Orbital 的 screen off 做真 DCS 关屏；Orbital 息屏后触摸/电源键短按唤醒，长按电源键关机 |
-| 传感器（加速度/陀螺/磁力/罗盘/光感） | ✅ | `beryl_scp_transport` + `beryl_sensorhub` 开机自动加载，attach LK 预载的 RV55 `scp.img`（SMC `0xc2000528/op3` + mbox3 direct IPI），枚举出 27 个传感器：ST `lsm6dsvq` 加速度/陀螺仪、QST `qmc6308` 磁力计（自动下发 `CONFIG_CMD` `boardid1=3` 软铁矩阵）+ 倾斜补偿指南针、SI `sip1328_als` 环境光；sysfs 读数、IIO triggered buffer、`iio-sensor-proxy`（Accel/ALS/Compass）均冷启动实测通过 |
+| 传感器（加速度/陀螺/磁力/罗盘/光感） | ✅ | `beryl_scp_transport` + `beryl_sensorhub` 开机自动加载，attach LK 预载的 RV55 `scp.img`（SMC `0xc2000528/op3` + mbox3 direct IPI），枚举出 27 个传感器：ST `lsm6dsvq` 加速度/陀螺仪、QST `qmc6308` 磁力计（自动下发 `CONFIG_CMD` `boardid1=3` 软铁矩阵）+ 倾斜补偿指南针、SI `sip1328_als` 环境光；sysfs 读数、IIO triggered buffer、`iio-sensor-proxy`（Accel/ALS/Compass）均冷启动实测通过；内置 `beryl-sensors` 20 Hz 终端水平仪/指南针 HUD |
+| SD / TF 卡槽 | ✅ | `mmc@11240000`（主线 `mediatek,mt8183-mmc`）+ `mt6369_sdcard.ko`（PMIF 驱动 MT6369 `VMCH` 3.3 V / `VMC` 3.3 V↔1.8 V）+ 192 MHz `msdcpll_d2` 时钟桩 + GPIO14 CD；实测 58.2 GiB SDXC 以 UHS-I SDR104（192 MHz，4-bit，1.8 V）识别，128 MiB 连续读取与挂载零错误 |
+| TTY 登录屏 / 软键盘 | ✅ | `beryl-update-issue` 手搓 FastFetch 风格 `/run/issue.d/50-beryl.issue`（NM dispatcher 在 IP 变化时自动 `agetty --reload` 原地刷新）；`buffyboard` 3.6.0（`CONFIG_INPUT_UINPUT=y`，开机默认展开，`fbdev_force_refresh=false`）+ `beryl-osk-trigger`（音量+切换、双指上滑呼出/下滑收起、`clear` 后 60 ms 自动重绘） |
 | 横屏 / 自动旋转 | 🚧 | 横屏布局已在真机验证（整场景旋转 90°，一屏完整，无滚动）；加速度计 IIO 与 `iio-sensor-proxy` 已就绪，Orbital 侧自动旋转与 `mount-matrix` 轴向校准待接 |
 
 ## 3. 部分可用 / 有前提
@@ -116,7 +119,7 @@ PPS 通过 mainline `drm_dsc_pps_payload_pack()` 生成，与 vendor 89 字节
 | 摄像头 | ❌ | imgsys/isp + sensor/EEPROM/AF，工程量大 |
 | 蜂窝（Modem/SIM/通话/数据） | ❌ | md1img + remoteproc/rpmsg/CCCI，工程量很大 |
 | 指纹 | ❌ | 未移植 |
-| SD 卡 | ❌ | DTS 有 `mmc0/mmc1`，未确认卡槽和 `sdhci-mtk` |
+| SD 卡 | ✅ | `mmc@11240000` 适配主线 `mediatek,mt8183-mmc` + `mt6369_sdcard.ko`（VMCH/VMC）+ 192 MHz 时钟桩；实测 UHS-I SDR104 (192 MHz, 4-bit, 1.8 V) 挂载读写零错误 |
 | Suspend / CPU idle | ❌ | 缺 PSCI idle + PMIC + 时钟/pinctrl 配合 |
 
 ## 5. 代码与镜像对应
@@ -148,6 +151,7 @@ PPS 通过 mainline `drm_dsc_pps_payload_pack()` 生成，与 vendor 89 字节
 | `beryl_pmif.ko` | `scripts/build_beryl_pmif.sh` | AP PMIF SWINF2 共享仲裁层（先构建） |
 | `mt6363_keys.ko` | `scripts/build_mt6363_keys.sh` | PMIC POWER / VOL-UP 轮询按键 |
 | `mt6369_vtp.ko` | `scripts/build_mt6369_vtp.sh` | MT6369 VTP 3.0 V regulator（触摸供电） |
+| `mt6369_sdcard.ko` | `scripts/build_mt6369_sdcard.sh` | MT6369 VMCH/VMC regulator（TF 卡槽 3.3 V 供电与 1.8 V UHS-I 切换） |
 | Wi-Fi / WMT 系列 | `scripts/build_wifi_modules.sh` | MT6631 STA |
 | `mt6685_rtc.ko` | `scripts/build_rtc_module.sh` | 硬件 RTC |
 | `beryl_scp_transport.ko` | `scripts/build_scp_transport.sh` | SCP mbox3/IPI 与 SMC release 传输层（先于 sensorhub 构建） |
@@ -168,7 +172,7 @@ rebind**。
 ### 5.3 运行时 DTB
 
 `kernel/dts/fragments/` 是已验证的功能片段（pinctrl、cpufreq、keys、
-thermal、scpsys、usb-otg、touch，以及回退用的 `backlight-panel`）。
+thermal、scpsys、sdcard、usb-otg、touch，以及回退用的 `backlight-panel`）。
 `kernel/dts/fragments-kms/` 是 **KMS route 2 DSC** 的专用生产片段
 （`dts.fragment` + `panel-full-init.dts.fragment`），由
 `scripts/dtb/build-kms.sh` 消费，不进入 `build-flashables.sh` 的默认片段集。
@@ -217,8 +221,11 @@ scripts/build_wifi_modules.sh
 scripts/build_rtc_module.sh
 scripts/build_mt6363_keys.sh
 scripts/build_mt6369_vtp.sh
+scripts/build_mt6369_sdcard.sh
 scripts/build_scp_transport.sh
 scripts/build_sensorhub.sh
+scripts/build_buffyboard.sh
+scripts/build_sensors_tool.sh
 DTBO_IMAGE=$PWD/prebuilt/stock-dtbo_a.img scripts/dtb/build-kms.sh
                                  # KMS DSC DTB -> scripts/dtb/out/kms/
 rootfs/debian13/build_debian.sh  # -> prebuilt/userdata-debian.img

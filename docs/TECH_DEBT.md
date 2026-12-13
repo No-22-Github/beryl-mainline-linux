@@ -100,8 +100,10 @@
 | 项 | 位置 | 为什么 | 风险 | 正规做法 |
 | --- | --- | --- | --- | --- |
 | 🟡 MT6369 VTP regulator 走 PMIF | `drivers/mt6369_vtp/`：SPMI SID 5，EN `0x1c15`，VOSEL `0x1da5`，3.0 V | 没有 mainline SPMI/regulator；触摸 `vtouch-supply` 需要 3.0 V | 依赖 `beryl_pmif` 仲裁 SWINF2；always-on，不能调压 | SPMI controller + MT6369 MFD/regulator |
+| 🟡 MT6369 VMCH/VMC regulator + MSDC1 时钟桩 | `drivers/mt6369_sdcard/`（SID 5：VMCH `0x1c95`/`0x1da9`/清 `0x1ca3` EINT、VMC `0x1ca4`/`0x1dad`）+ `kernel/dts/fragments/sdcard/dts.fragment`（`mediatek,mt8183-mmc` + 192 MHz/136.5 MHz fixed-clock） | 没有 mainline SPMI/MT6369 regulator 和 `clk-mt6855`；复用 LK 放开的 `PERAO1` bit5/6 与 384 MHz `MSDCPLL`（`/2 = 192 MHz`） | 依赖 `beryl_pmif` 与 LK 保持 MSDCPLL/PERAO1 开启；清除 VMCH 硬件 EINT 改为由 `mmc_core` + GPIO14 `cd-gpios` 控制断电 | SPMI controller + MT6369 MFD/regulator 与 `clk-mt6855` 就绪后替换 |
+| 🟡 `beryl-osk-trigger` 60 ms `/dev/fb0` 哨兵重绘 | `tools/beryl-osk-trigger/beryl-osk-trigger.c` | `clear`（`\033[3J`）触发内核 `fbcon_clear_margins()` 涂黑键盘区，Buffyboard 无感知；轮询 5 个背景像素检出纯黑后发 `SIGUSR1` 重绘 | Buffyboard 运行时每 60 ms 轻度唤醒（收起时 1.5 s）；依赖非纯黑键盘主题底色（如 `adwaita-dark` `0xff242424`） | 上游 Buffyboard 或 Wayland/DRM 合成器原生处理 |
 | 🟡 MT6363 按键 25 ms 轮询 | `drivers/mt6363_keys/`：PMIF SID 4，TOPSTATUS `0x1e` | vendor 的 PMIC 按键是 IRQ 驱动（release_irq）；mainline 没有 MT6363 key 驱动 | 轮询唤醒；极短按可能丢；debounce 固定 | MT6363 MFD + key IRQ 驱动 |
-| 🟡 `softdep ... pre: beryl_pmif` | `mt6363_keys`/`mt6369_vtp`/`mt6685_rtc` | SWINF2 由共享 `beryl_pmif` 仲裁 | 仍有模块顺序依赖（depmod + softdep） | 真正的 SPMI controller 就绪后去掉 |
+| 🟡 `softdep ... pre: beryl_pmif` | `mt6363_keys`/`mt6369_vtp`/`mt6369_sdcard`/`mt6685_rtc` | SWINF2 由共享 `beryl_pmif` 仲裁 | 仍有模块顺序依赖（depmod + softdep） | 真正的 SPMI controller 就绪后去掉 |
 | 🟡 `beryl_pmif` 共享 SWINF2 仲裁层 | `drivers/beryl_pmif/`：全局 spinlock + 裸 PMIF 寄存器；`wmt_drv` 仍单独 ioremap `PMIF_SPMI_M` 0x000–0x1ff | 主线没有 MT6855 SPMI controller，四个模块共用同一 SWINF2 通道 | 仍是裸寄存器访问；锁内忙等最坏 ~12 ms；与未来 `spmi-mtk-pmif` 争用风险 | `spmi-mtk-pmif` 加 MT6855 compatible + MT6363 MFD/regulator 就绪后，删除 `beryl_pmif` 及所有 softdep |
 | 🟢 触摸坐标不校准 | 驱动 `focaltech-ft3519.c` + `fragments/touch` | 原先 `focaltech,x-max = <1057>` 把有效宽度拉伸到 1080；实测自然坐标更准，已删除校准和 DT 属性 | 边缘可能有 1–2% 的控制器/面板几何差异 | 保持自然坐标；若换屏再按 panel geometry 校准 |
 | 🟡 Shared GPIO proxy | defconfig `CONFIG_GPIO_SHARED_PROXY=y` | vendor `focaltech,reset-gpio` 和标准 `reset-gpios` 同时占用 GPIO3/22；panel `led-en-gpios` 也参与 | 双占用被 proxy 掩盖；行为依赖 vendor 属性 | 干净 DT，单一 owner；修 panel/touch pinctrl |
@@ -123,9 +125,9 @@
 
 | 前置里程碑 | 可以移除 |
 | --- | --- |
-| `clk-mt6855` 核心时钟树 | `clk_ignore_unused`、i2c 26 MHz 兜底、I2C0 CLR gate 直写 |
+| `clk-mt6855` 核心时钟树 | `clk_ignore_unused`、i2c 26 MHz 兜底、I2C0 CLR gate 直写、MSDC1 fixed-clock 桩 |
 | `mt6855-scpsys` 完整域 | `pd_ignore_unused`、部分直写电源域 |
-| SPMI controller + MT6685/6369 MFD | `beryl_pmif`、RTC 的 PMIF 直写与 `softdep`、`mt6369_vtp`、WMT 的部分 SPMI 直写 |
+| SPMI controller + MT6685/6369 MFD | `beryl_pmif`、RTC 的 PMIF 直写与 `softdep`、`mt6369_vtp`、`mt6369_sdcard`、WMT 的部分 SPMI 直写 |
 | MT6363 MFD + key IRQ | `mt6363_keys` 轮询与 `softdep` |
 | 干净 DTS + vendor_boot 构建 | 原厂 DTB、framebuffer `nomap` 硬编码（改 DRM）、shared GPIO proxy |
 | `mediatek-drm` + panel + DSC（route 2，60 Hz） | `simpledrm`/`fbcon` 回退、`nomap` 保留区（回退仍需要）、fixed-clock 桩（等 clk 驱动） |

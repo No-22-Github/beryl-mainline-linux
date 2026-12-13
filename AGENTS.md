@@ -60,8 +60,11 @@ scripts/build_wifi_modules.sh    # CONNAC/WMT -> prebuilt/modules
 scripts/build_rtc_module.sh      # mt6685_rtc.ko
 scripts/build_mt6363_keys.sh     # mt6363_keys.ko
 scripts/build_mt6369_vtp.sh      # mt6369_vtp.ko
+scripts/build_mt6369_sdcard.sh   # mt6369_sdcard.ko (VMCH/VMC for microSD)
 scripts/build_scp_transport.sh   # beryl_scp_transport.ko + .symvers
 scripts/build_sensorhub.sh       # beryl_sensorhub.ko (needs transport .symvers)
+scripts/build_buffyboard.sh      # buffyboard + beryl-osk-trigger -> prebuilt/buffyboard/
+scripts/build_sensors_tool.sh    # beryl-sensors HUD -> prebuilt/tools-arm64/
 scripts/fetch_docker_cli.sh      # once: prebuilt/docker-cli/docker
 rootfs/debian13/build_debian.sh  # -> prebuilt/userdata-debian.img (ext4)
 FS=btrfs rootfs/debian13/build_debian.sh  # -> prebuilt/userdata-btrfs.img
@@ -144,9 +147,13 @@ ping -c1 223.5.5.5
   `fragments-wip/` (abandoned experiments).
 - `drivers/` — out-of-tree: `beryl_pmif` (shared AP PMIF SWINF2 arbiter),
   `wlan_gen4m` (+ WMT/BTIF/shim), `mt6363_keys`, `mt6369_vtp`,
-  `mt6685_rtc`, `scp_sensor` (`beryl_scp_transport` + `beryl_sensorhub` IIO),
-  plus manual-only diagnostic modules `scp_probe`/`scp_release` (the
-  battery/charger now lives in-tree in `kernel/patches/0025`).
+  `mt6369_sdcard` (VMCH/VMC SD-card LDOs), `mt6685_rtc`, `scp_sensor`
+  (`beryl_scp_transport` + `beryl_sensorhub` IIO), plus manual-only diagnostic
+  modules `scp_probe`/`scp_release` (the battery/charger now lives in-tree in
+  `kernel/patches/0025`).
+- `tools/` — native arm64 userspace utilities: `beryl-osk-trigger` (VOL-UP /
+  2-finger swipe Buffyboard toggle + `/dev/fb0` auto-redraw) and `beryl-sensors`
+  (real-time terminal bubble level / compass / IMU+ALS HUD).
 - `rootfs/initramfs/init` — busybox init (mount/switch_root + rescue path).
 - `rootfs/debian13/` — rootfs Dockerfile, build script, systemd units/NM config.
 - `scripts/` — build/deploy helpers (all idempotent); `scripts/dtb/` builds
@@ -162,8 +169,18 @@ ping -c1 223.5.5.5
 - Kernel/console logs: `journalctl -b`, `dmesg`, `/var/log/initramfs.log`.
 - Wi-Fi driver log level: `cat /proc/net/wlan/dbgLevel`, set at runtime with
   `echo 0xFF:0x2f > /proc/net/wlan/dbgLevel` (default is quiet `0x03`).
-- RTC, keys and VTP now depend on the shared `beryl_pmif` SWINF2 arbiter,
-  not on `wmt_drv`; `softdep ... pre: beryl_pmif` is intentional.
+- RTC, keys, VTP and SD-card regulators now depend on the shared `beryl_pmif`
+  SWINF2 arbiter, not on `wmt_drv`; `softdep ... pre: beryl_pmif` is intentional.
+- MicroSD (TF) card: `mt6369_sdcard` auto-loads via `beryl-sdcard.conf` and
+  supplies `VMCH` (3.3 V) and `VMC` (3.3 V <-> 1.8 V) to `11240000.mmc`
+  (`mediatek,mt8183-mmc`, UHS-I SDR104 at 192 MHz, CD on GPIO14). Check
+  `dmesg | grep -E 'mt6369_sdcard|mmc'`, `lsblk`, and `/sys/kernel/debug/mmc0/ios`.
+- TTY login banner & OSK: `beryl-update-issue` generates `/run/issue.d/50-beryl.issue`
+  (refreshed via NM dispatcher + `agetty --reload`). `buffyboard.service` starts
+  expanded on boot (`CONFIG_INPUT_UINPUT=y`, `fbdev_force_refresh=false` so
+  `fbcon` does not wipe the keyboard); toggle with VOL-UP, 2-finger vertical
+  swipe, or `beryl-osk on|off|toggle`. Run `beryl-sensors` for the real-time
+  bubble level / compass / IMU HUD.
 - Battery is built in: `/sys/class/power_supply/battery` must exist before
   userspace (no `mt6375_beryl.ko` module any more).
 - Filesystems: `#101` has BTRFS/F2FS built in; userdata is now BTRFS
