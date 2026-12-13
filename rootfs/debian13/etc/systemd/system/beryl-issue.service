@@ -1,0 +1,13 @@
+[Unit]
+Description=Generate tty1 FastFetch-style login banner (/run/issue.d/50-beryl.issue)
+Documentation=file:///usr/local/sbin/beryl-update-issue
+DefaultDependencies=no
+After=local-fs.target
+Before=getty-pre.target getty@tty1.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/beryl-update-issue
+
+[Install]
+WantedBy=multi-user.target

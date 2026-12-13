@@ -1,0 +1,18 @@
+#!/bin/bash
+# NetworkManager dispatcher hook: refresh the tty1 login banner whenever a
+# real network interface changes state or receives a new DHCP lease.
+set -euo pipefail
+
+IFACE="${1:-}"
+ACTION="${2:-}"
+
+case "$IFACE" in
+    wlan*|usb*|eth*|en*) ;;
+    *) exit 0 ;;
+esac
+
+case "$ACTION" in
+    up|down|dhcp4-change|dhcp6-change|connectivity-change)
+        [ -x /usr/local/sbin/beryl-update-issue ] && /usr/local/sbin/beryl-update-issue || true
+        ;;
+esac

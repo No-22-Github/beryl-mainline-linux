@@ -1,0 +1,311 @@
+#!/bin/bash
+# Generate /run/issue.d/50-beryl.issue (FastFetch-style login banner for tty1)
+# and reload running agetty instances so the login prompt refreshes in place.
+#
+# Usage:
+#   beryl-update-issue              Write /run/issue.d/50-beryl.issue and reload agetty
+#   beryl-update-issue --no-reload  Write issue file without calling agetty --reload
+#   beryl-update-issue --print      Print the banner to stdout without touching /run
+set -euo pipefail
+
+MODE="update"
+case "${1:-}" in
+    "")          MODE="update" ;;
+    --no-reload) MODE="write" ;;
+    --print)     MODE="print" ;;
+    -h|--help)
+        echo "Usage: $0 [--no-reload | --print]"
+        exit 0
+        ;;
+    *)
+        echo "Unknown option: $1" >&2
+        exit 1
+        ;;
+esac
+
+ISSUE_DIR="/run/issue.d"
+ISSUE_FILE="$ISSUE_DIR/50-beryl.issue"
+
+# ANSI colors matching FastFetch's Debian preset (standard VT100/Linux console)
+ESC=$'\033'
+RST="${ESC}[0m"
+RED="${ESC}[1;31m"
+WHT="${ESC}[1;37m"
+GRN="${ESC}[1;32m"
+YLW="${ESC}[1;33m"
+
+# --- Host & OS ---
+HOST=$(hostname 2>/dev/null || cat /etc/hostname 2>/dev/null || echo "beryl")
+ARCH=$(uname -m 2>/dev/null || echo "aarch64")
+KERNEL=$(uname -r 2>/dev/null || echo "unknown")
+OS_NAME="Debian GNU/Linux"
+if [ -r /etc/os-release ]; then
+    OS_NAME=$(awk -F= '/^PRETTY_NAME=/{gsub(/^"|"$/, "", $2); print $2; exit}' /etc/os-release || true)
+    [ -n "$OS_NAME" ] || OS_NAME="Debian GNU/Linux"
+fi
+SOC_MODEL="MT6855"
+if [ -r /proc/device-tree/model ]; then
+    SOC_MODEL=$(tr -d '\0\n' < /proc/device-tree/model 2>/dev/null || echo "MT6855")
+fi
+
+# --- CPU & Thermal ---
+CORES=$(nproc 2>/dev/null || echo "?")
+MAX_KHZ=0
+for p in /sys/devices/system/cpu/cpufreq/policy*/cpuinfo_max_freq; do
+    [ -r "$p" ] || continue
+    v=$(cat "$p" 2>/dev/null || echo 0)
+    if [ "${v:-0}" -gt "$MAX_KHZ" ] 2>/dev/null; then
+        MAX_KHZ=$v
+    fi
+done
+CPU_FREQ=""
+if [ "$MAX_KHZ" -gt 0 ]; then
+    CPU_FREQ=$(awk -v k="$MAX_KHZ" 'BEGIN{printf " @ %.2f GHz", k/1000000}')
+fi
+
+CPU_MAX_MC=0
+for z in /sys/class/thermal/thermal_zone*; do
+    [ -r "$z/type" ] && [ -r "$z/temp" ] || continue
+    zt=$(cat "$z/type" 2>/dev/null || true)
+    case "$zt" in
+        cpu_*|soc*)
+            tv=$(cat "$z/temp" 2>/dev/null || true)
+            if [ -n "$tv" ] && [ "$tv" -gt "$CPU_MAX_MC" ] 2>/dev/null; then
+                CPU_MAX_MC=$tv
+            fi
+            ;;
+    esac
+done
+CPU_TEMP=""
+if [ "$CPU_MAX_MC" -gt 0 ]; then
+    CPU_TEMP=$(awk -v t="$CPU_MAX_MC" 'BEGIN{printf " [%.1f C]", t/1000}')
+fi
+CPU_LINE="${SOC_MODEL} (${CORES})${CPU_FREQ}${CPU_TEMP}"
+
+# --- Memory & Swap ---
+MEM_LINE=$(free -m 2>/dev/null | awk '
+    /^Mem:/ {
+        mt=$2; mu=$3; mp=(mt>0 ? int(mu*100/mt) : 0)
+        printf "%d MiB / %d MiB (%d%%)", mu, mt, mp
+    }' || echo "unknown")
+SWAP_LINE=$(free -m 2>/dev/null | awk '
+    /^Swap:/ {
+        st=$2; su=$3; sp=(st>0 ? int(su*100/st) : 0)
+        if (st > 0) printf "%d MiB / %d MiB (%d%%)", su, st, sp
+    }' || true)
+
+# --- Root Disk ---
+FSTYPE=$(findmnt -n -o FSTYPE / 2>/dev/null || echo "")
+DISK_LINE=$(df -h / 2>/dev/null | awk -v fs="$FSTYPE" '
+    NR==2 {
+        if (fs != "") printf "%s / %s (%s) - %s", $3, $2, $5, fs
+        else printf "%s / %s (%s)", $3, $2, $5
+    }' || echo "unknown")
+
+# --- Display ---
+DISP_RES="unknown"
+if [ -r /sys/class/graphics/fb0/virtual_size ]; then
+    DISP_RES=$(tr ',' 'x' < /sys/class/graphics/fb0/virtual_size 2>/dev/null || echo "unknown")
+fi
+DISP_DRV=""
+if [ -r /proc/fb ]; then
+    FB0=$(awk '$1=="0"{print $2; exit}' /proc/fb 2>/dev/null || true)
+    case "$FB0" in
+        mediatekdrmfb) DISP_DRV="KMS" ;;
+        simple*)       DISP_DRV="simpledrm" ;;
+        "")            DISP_DRV="" ;;
+        *)             DISP_DRV="$FB0" ;;
+    esac
+fi
+if [ -n "$DISP_DRV" ]; then
+    DISP_LINE="${DISP_RES} (${DISP_DRV})"
+else
+    DISP_LINE="${DISP_RES}"
+fi
+
+# --- Battery ---
+BAT_LINE="unavailable"
+BAT_DIR="/sys/class/power_supply/battery"
+if [ -r "$BAT_DIR/capacity" ]; then
+    BAT_CAP=$(cat "$BAT_DIR/capacity" 2>/dev/null || echo "?")
+    BAT_STAT=$(cat "$BAT_DIR/status" 2>/dev/null || echo "Unknown")
+    BAT_EXTRA=""
+    if [ -r "$BAT_DIR/voltage_now" ]; then
+        BAT_V=$(awk '{printf "%.2fV", $1/1000000}' "$BAT_DIR/voltage_now" 2>/dev/null || true)
+        [ -n "$BAT_V" ] && BAT_EXTRA="${BAT_EXTRA}, ${BAT_V}"
+    fi
+    if [ -r "$BAT_DIR/temp" ]; then
+        BAT_T=$(awk '{printf "%.1f C", $1/10}' "$BAT_DIR/temp" 2>/dev/null || true)
+        [ -n "$BAT_T" ] && BAT_EXTRA="${BAT_EXTRA}, ${BAT_T}"
+    fi
+    BAT_LINE="${BAT_CAP}% [${BAT_STAT}${BAT_EXTRA}]"
+fi
+
+# --- Network: USB (usb0) ---
+USB_CIDR=$(ip -o -4 addr show dev usb0 scope global 2>/dev/null | awk '{print $4; exit}' || true)
+USB_IP="${USB_CIDR%%/*}"
+if [ -n "$USB_CIDR" ]; then
+    USB_LINE="${GRN}${USB_CIDR}${RST}"
+else
+    USB_LINE="${YLW}down${RST}"
+fi
+
+# --- Network: Wi-Fi (wlan0) ---
+WLAN_CIDR=$(ip -o -4 addr show dev wlan0 scope global 2>/dev/null | awk '{print $4; exit}' || true)
+WLAN_IP="${WLAN_CIDR%%/*}"
+WLAN_SSID=""
+WLAN_BAND=""
+if command -v iw >/dev/null 2>&1; then
+    IW_OUT=$(iw dev wlan0 link 2>/dev/null || true)
+    WLAN_SSID=$(printf '%s\n' "$IW_OUT" | sed -n 's/^[[:space:]]*SSID: //p' | head -1)
+    WLAN_FREQ=$(printf '%s\n' "$IW_OUT" | awk '/^[[:space:]]*freq:/{print int($2); exit}')
+    if [ -n "${WLAN_FREQ:-}" ]; then
+        if [ "$WLAN_FREQ" -ge 5000 ] 2>/dev/null; then
+            WLAN_BAND="5GHz"
+        elif [ "$WLAN_FREQ" -ge 2400 ] 2>/dev/null; then
+            WLAN_BAND="2.4GHz"
+        fi
+    fi
+fi
+
+if [ -n "$WLAN_CIDR" ]; then
+    META=""
+    [ -n "$WLAN_SSID" ] && META="$WLAN_SSID"
+    if [ -n "$WLAN_BAND" ]; then
+        [ -n "$META" ] && META="${META}, ${WLAN_BAND}" || META="$WLAN_BAND"
+    fi
+    if [ -n "$META" ]; then
+        WLAN_LINE="${GRN}${WLAN_CIDR}${RST} [${META}]"
+    else
+        WLAN_LINE="${GRN}${WLAN_CIDR}${RST}"
+    fi
+elif [ -n "$WLAN_SSID" ]; then
+    WLAN_LINE="${YLW}associating...${RST} [${WLAN_SSID}]"
+else
+    WLAN_LINE="${YLW}disconnected${RST}"
+fi
+
+# Prefer the shortest non-link-local IPv6 address on wlan0 (e.g. DHCPv6 /128)
+WLAN_IP6=$(ip -o -6 addr show dev wlan0 scope global 2>/dev/null | \
+    awk '{sub(/\/.*/, "", $4); print length($4), $4}' | sort -n | awk 'NR==1{print $2}' || true)
+
+# --- SSH hint ---
+if [ -n "$WLAN_IP" ] && [ -n "$USB_IP" ]; then
+    SSH_TARGETS="ssh root@${WLAN_IP}  |  ${USB_IP}"
+elif [ -n "$WLAN_IP" ]; then
+    SSH_TARGETS="ssh root@${WLAN_IP}"
+elif [ -n "$USB_IP" ]; then
+    SSH_TARGETS="ssh root@${USB_IP}"
+else
+    SSH_TARGETS="waiting for network..."
+fi
+
+# --- FastFetch 2-row color palette ---
+PAL1=""
+for c in 40 41 42 43 44 45 46 47; do
+    PAL1="${PAL1}${ESC}[${c}m   "
+done
+PAL1="${PAL1}${RST}"
+
+PAL2=""
+for c in 100 101 102 103 104 105 106 107; do
+    PAL2="${PAL2}${ESC}[${c}m   "
+done
+PAL2="${PAL2}${RST}"
+
+# --- Exact FastFetch official Debian logo (17 lines, 27 visible columns) ---
+LOGO=(
+    "${WHT}        _,met\$\$\$\$\$gg.      ${RST}"
+    "${WHT}     ,g\$\$\$\$\$\$\$\$\$\$\$\$\$\$\$P.   ${RST}"
+    "${WHT}   ,g\$\$P\"\"       \"\"\"Y\$\$.\". ${RST}"
+    "${WHT}  ,\$\$P'              \`\$\$\$. ${RST}"
+    "${WHT}',\$\$P       ,ggs.     \`\$\$b:${RST}"
+    "${WHT}\`d\$\$'     ,\$P\"'   ${RED}.${WHT}    \$\$\$ ${RST}"
+    "${WHT} \$\$P      d\$'     ${RED},${WHT}    \$\$P ${RST}"
+    "${WHT} \$\$:      \$\$.   ${RED}-${WHT}    ,d\$\$' ${RST}"
+    "${WHT} \$\$;      Y\$b._   _,d\$P'   ${RST}"
+    "${WHT} Y\$\$.    ${RED}\`.${WHT}\`\"Y\$\$\$\$P\"'      ${RST}"
+    "${WHT} \`\$\$b      ${RED}\"-.__${WHT}           ${RST}"
+    "${WHT}  \`Y\$\$b                    ${RST}"
+    "${WHT}   \`Y\$\$.                   ${RST}"
+    "${WHT}     \`\$\$b.                 ${RST}"
+    "${WHT}       \`Y\$\$b.              ${RST}"
+    "${WHT}         \`\"Y\$b._           ${RST}"
+    "${WHT}             \`\"\"\"\"         ${RST}"
+)
+
+TITLE_PLAIN="root@${HOST}"
+SEP=$(printf '%*s' "${#TITLE_PLAIN}" '' | tr ' ' '-')
+
+INFO=(
+    "${RED}root${RST}@${RED}${HOST}${RST}"
+    "${SEP}"
+    "${RED}Host${RST}: Xiaomi Redmi Note 14 5G (beryl)"
+    "${RED}OS${RST}: ${OS_NAME} ${ARCH}"
+    "${RED}Kernel${RST}: Linux ${KERNEL}"
+    "${RED}CPU${RST}: ${CPU_LINE}"
+    "${RED}Memory${RST}: ${MEM_LINE}"
+)
+if [ -n "$SWAP_LINE" ]; then
+    INFO+=("${RED}Swap${RST}: ${SWAP_LINE}")
+fi
+INFO+=(
+    "${RED}Disk (/)${RST}: ${DISK_LINE}"
+    "${RED}Display${RST}: ${DISP_LINE}"
+    "${RED}Battery${RST}: ${BAT_LINE}"
+    "${RED}USB (usb0)${RST}: ${USB_LINE}"
+    "${RED}Wi-Fi (wlan0)${RST}: ${WLAN_LINE}"
+)
+if [ -n "$WLAN_IP6" ]; then
+    INFO+=("${RED}IPv6 (wlan0)${RST}: ${WLAN_IP6}")
+fi
+INFO+=(
+    "${RED}SSH${RST}: ${WHT}${SSH_TARGETS}${RST}"
+    ""
+    "${PAL1}"
+    "${PAL2}"
+)
+
+render_banner() {
+    local i total n_logo n_info left right
+    n_logo=${#LOGO[@]}
+    n_info=${#INFO[@]}
+    total=$(( n_logo > n_info ? n_logo : n_info ))
+    for ((i = 0; i < total; i++)); do
+        if [ "$i" -lt "$n_logo" ]; then
+            left="${LOGO[$i]}"
+        else
+            left="                           "
+        fi
+        right=""
+        if [ "$i" -lt "$n_info" ]; then
+            right="${INFO[$i]}"
+        fi
+        printf ' %s   %s\n' "$left" "$right"
+    done
+    printf '\n'
+}
+
+if [ "$MODE" = "print" ]; then
+    render_banner
+    exit 0
+fi
+
+mkdir -p "$ISSUE_DIR"
+TMP=$(mktemp "${ISSUE_DIR}/.50-beryl.XXXXXX")
+trap 'rm -f "$TMP"' EXIT
+
+# agetty interprets backslashes in issue files; escape any literal backslash
+# (e.g. from a Wi-Fi SSID) so it renders verbatim.
+render_banner | sed 's/\\/\\\\/g' > "$TMP"
+chmod 644 "$TMP"
+mv -f "$TMP" "$ISSUE_FILE"
+trap - EXIT
+
+if [ "$MODE" = "update" ] && command -v agetty >/dev/null 2>&1; then
+    agetty --reload 2>/dev/null || true
+    if command -v pkill >/dev/null 2>&1 && pkill -0 -x buffyboard 2>/dev/null; then
+        sleep 0.2
+        pkill -USR1 -x buffyboard 2>/dev/null || true
+    fi
+fi
