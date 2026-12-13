@@ -56,7 +56,6 @@
 | 🟡 trixie 无 docker CLI，装静态 27.5.1 | `scripts/fetch_docker_cli.sh` | Debian 13 `docker.io` 不带 CLI | 版本漂移 | 固定版本/等 Debian 打包 |
 | 🟡 `beryl-hwclock` 用 busybox hwclock | unit | trixie 没有 `util-linux-extra`（hwclock） | busybox 语义/选项不同 | 若可用则换 util-linux |
 | 🟡 `udhcpd` + NM 静态 usb0 | units | USB 救援链路要固定 IP/DHCP | 两个网络管理组件 | NM shared/dnsmasq 单一路径 |
-| 🟢 `beryl-console` 直写 `/dev/tty0` | unit | 开机仪表盘 | 会覆盖 getty 首屏 | plymouth/motd |
 | 🟡 userdata = BTRFS；Docker overlay2 on btrfs | `rootfs/initramfs/init` 双模、`build_debian.sh` `FS=btrfs`、`beryl-resize`、`daemon.json` | BTRFS 已迁移并验证；Docker 仍用 overlay2，官方推荐 backing 是 ext4/xfs，BTRFS 上可用但非官方支持 | fastboot 37 不能刷 userdata（AVB footer 读分区失败），必须用 platform-tools 34；overlay2 在 BTRFS 上的长期稳定性未大规模验证 | 优先保持 `prebuilt/tools/fastboot`；Docker 数据可改放 ext4 loop 继续 overlay2，或切 Docker btrfs driver（需独立 Btrfs 块设备）；ext4 回退镜像保留 |
 
 ## 5. 构建与可复现性（最需要补的）

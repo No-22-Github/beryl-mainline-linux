@@ -52,7 +52,7 @@ set_orbital_orientation() {
 
 case "${1:-}" in
 off)
-	systemctl stop beryl-console.service getty@tty1.service 2>/dev/null
+	systemctl stop getty@tty1.service 2>/dev/null
 	pkill -x Orbital 2>/dev/null
 	[ -w "$BL/bl_power" ] && echo 1 > "$BL/bl_power" 2>/dev/null
 	echo 0 > /sys/class/vtconsole/vtcon1/bind 2>/dev/null

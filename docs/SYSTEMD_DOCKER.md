@@ -114,7 +114,6 @@ iw dev wlan0 scan | grep SSID
 | `beryl-resize.service` | online `resize2fs` of the userdata partition on first boot (flags `/var/lib/beryl-resized`) |
 | `beryl-udhcpd.service` | DHCP for the USB CDC-ECM link |
 | `beryl-hwclock.service` | writes the system clock to the MT6685 RTC on shutdown (`busybox hwclock -u -w`) |
-| `beryl-console.service` | boot dashboard on `/dev/tty0` |
 | `systemd-timesyncd` | NTP (falls back to the RTC when offline); servers `ntp.aliyun.com` |
 | `systemd-zram-generator` | zram0 swap, `min(ram/2, 4 GiB)`, zstd |
 

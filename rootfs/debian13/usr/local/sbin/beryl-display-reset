@@ -103,13 +103,11 @@ full_rebind() {
         sleep 1
     fi
 
-    # 5. Reattach the console and repaint.
+    # 5. Reattach the console and redraw getty.
     if [ -w "$VTCON" ]; then
         echo 1 > "$VTCON" || true
     fi
-    if command -v beryl-console >/dev/null 2>&1; then
-        beryl-console || true
-    fi
+    systemctl --no-block restart getty@tty1.service 2>/dev/null || true
 
     echo "display chain reinitialized"
 }

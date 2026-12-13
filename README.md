@@ -90,7 +90,7 @@ is blocked on unpublished firmware.
 │       ├── Dockerfile                           # systemd + NetworkManager + Docker base image
 │       ├── build_debian.sh                      # builds prebuilt/userdata-debian.img
 │       ├── etc/                                 # NM profiles, systemd units, modprobe.d, fstab
-│       └── usr/local/                           # beryl-usb-gadget, beryl-resize, beryl-console, reboot-fastboot
+│       └── usr/local/                           # beryl-usb-gadget, beryl-resize, beryl-screen, reboot-fastboot
 ├── docker/Dockerfile.kbuild                     # ARM64 kernel & module build environment
 ├── scripts/
 │   ├── prepare_kernel_tree.sh                   # upstream base + patches + DTS into the Docker volume

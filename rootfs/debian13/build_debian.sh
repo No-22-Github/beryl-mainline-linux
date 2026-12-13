@@ -109,7 +109,7 @@ else
     sed -i "s|^LABEL=beryl-debian.*|LABEL=beryl-debian  /  ext4  defaults,noatime  0 1|" \
         /tmp/rootfs/etc/fstab
 fi
-chmod 755 /tmp/rootfs/usr/local/sbin/beryl-resize /tmp/rootfs/usr/local/sbin/beryl-console \
+chmod 755 /tmp/rootfs/usr/local/sbin/beryl-resize \
     /tmp/rootfs/usr/local/sbin/beryl-screen /tmp/rootfs/usr/local/sbin/beryl-usb-gadget \
     /tmp/rootfs/usr/local/sbin/beryl-display-reset
 chmod 600 /tmp/rootfs/etc/NetworkManager/system-connections/*.nmconnection 2>/dev/null || true
@@ -146,7 +146,7 @@ echo "--- enable services (offline systemctl inside the rootfs)"
 SYSTEMD_OFFLINE=1 chroot /tmp/rootfs /bin/systemctl enable \
     NetworkManager.service ssh.service docker.service containerd.service \
     systemd-timesyncd.service beryl-usb-gadget.service beryl-hwclock.service \
-    beryl-resize.service beryl-udhcpd.service beryl-console.service >/dev/null
+    beryl-resize.service beryl-udhcpd.service >/dev/null
 SYSTEMD_OFFLINE=1 chroot /tmp/rootfs /bin/systemctl set-default multi-user.target >/dev/null
 # console-getty and getty@tty1 share the same VT; keep only the tty1 getty.
 SYSTEMD_OFFLINE=1 chroot /tmp/rootfs /bin/systemctl mask console-getty.service >/dev/null
