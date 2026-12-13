@@ -146,8 +146,7 @@ echo "--- enable services (offline systemctl inside the rootfs)"
 SYSTEMD_OFFLINE=1 chroot /tmp/rootfs /bin/systemctl enable \
     NetworkManager.service ssh.service docker.service containerd.service \
     systemd-timesyncd.service beryl-usb-gadget.service beryl-hwclock.service \
-    beryl-resize.service beryl-udhcpd.service beryl-console.service \
-    console-setup.service >/dev/null
+    beryl-resize.service beryl-udhcpd.service beryl-console.service >/dev/null
 SYSTEMD_OFFLINE=1 chroot /tmp/rootfs /bin/systemctl set-default multi-user.target >/dev/null
 # console-getty and getty@tty1 share the same VT; keep only the tty1 getty.
 SYSTEMD_OFFLINE=1 chroot /tmp/rootfs /bin/systemctl mask console-getty.service >/dev/null
