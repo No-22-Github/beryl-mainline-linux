@@ -33,6 +33,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         f2fs-tools \
         iio-sensor-proxy \
         libiio-utils \
+        libinput10 \
+        libinih1 \
         console-setup \
         console-setup-linux \
         kbd \

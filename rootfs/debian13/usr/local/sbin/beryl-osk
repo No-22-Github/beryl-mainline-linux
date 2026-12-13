@@ -1,0 +1,28 @@
+#!/bin/bash
+# Control the Buffyboard TTY on-screen keyboard.
+# Usage: beryl-osk [on | off | toggle | status]
+set -euo pipefail
+
+CMD="${1:-status}"
+case "$CMD" in
+    on|show|start)
+        systemctl start buffyboard.service
+        ;;
+    off|hide|stop)
+        systemctl stop buffyboard.service
+        ;;
+    toggle)
+        if systemctl is-active --quiet buffyboard.service; then
+            systemctl stop buffyboard.service
+        else
+            systemctl start buffyboard.service
+        fi
+        ;;
+    status)
+        systemctl is-active buffyboard.service || true
+        ;;
+    *)
+        echo "Usage: $0 [on | off | toggle | status]" >&2
+        exit 1
+        ;;
+esac

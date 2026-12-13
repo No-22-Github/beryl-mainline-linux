@@ -1,0 +1,13 @@
+[Unit]
+Description=Beryl TTY on-screen keyboard trigger (VOL-UP & 2-finger swipe)
+Documentation=file:///usr/local/sbin/beryl-osk
+After=systemd-modules-load.service buffyboard.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/beryl-osk-trigger
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

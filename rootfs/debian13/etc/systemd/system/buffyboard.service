@@ -1,0 +1,15 @@
+[Unit]
+Description=Buffyboard TTY on-screen keyboard
+Documentation=https://gitlab.postmarketos.org/postmarketOS/buffybox
+After=getty@tty1.service beryl-issue.service systemd-udev-settle.service
+ConditionPathExists=/dev/fb0
+ConditionPathExists=/dev/uinput
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/buffyboard -d 320
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
