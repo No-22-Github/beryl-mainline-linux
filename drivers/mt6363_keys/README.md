@@ -14,16 +14,27 @@ intentionally not handled here.
 The driver polls `TOPSTATUS` (register `0x1e`, SPMI slave ID 4) over the AP
 PMIF SWINF2 channel every 25 ms, debounces over 2 samples and reports through
 evdev. It never writes a PMIC register; the only write is the AP-side
-`SWINF2_VLD_CLR` acknowledge. The PMIF is brought up by `wmt_drv`, hence:
+`SWINF2_VLD_CLR` acknowledge.
 
-    softdep mt6363_keys pre: wmt_drv
+PMIF access goes through the shared `beryl_pmif` module
+(`drivers/beryl_pmif/`), which owns the single ioremap of `0x1c804000` and the
+single channel spinlock; all four users (`mt6363_keys`, `mt6369_vtp`,
+`mt6685_rtc`, `wmt_drv`) call its exported helpers.  There is therefore no
+dependency on the Wi-Fi stack: `wmt_drv` no longer has to be loaded first, and
+this driver keeps working even if Wi-Fi is unloaded or never loaded.  The
+rootfs softdep expresses the real dependency:
+
+    softdep mt6363_keys pre: beryl_pmif
 
 Why polling: MT6363 does expose PSC key interrupts (hwirq 48/49 press,
 51/52 release) through its interrupt controller, but mainline has no MT6363
 MFD/SPMI driver yet, so those lines cannot be requested.
 
-Build (arm64 Docker kbuild, same pattern as the other out-of-tree modules):
+Build (arm64 Docker kbuild, same pattern as the other out-of-tree modules).
+`beryl_pmif` must be built first: the script refuses to start without
+`prebuilt/modules/beryl_pmif.symvers`.
 
+    scripts/build_beryl_pmif.sh
     scripts/build_mt6363_keys.sh
 
 Load:

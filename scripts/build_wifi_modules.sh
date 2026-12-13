@@ -20,6 +20,14 @@ if [ ${#MODULES[@]} -eq 0 ]; then
     MODULES=(btif_drv mtk_wifi_shim wmt_drv wmt_chrdev_wifi wlan_gen4m)
 fi
 
+# wmt_drv now reaches the PMIC through the shared beryl_pmif module, so its
+# link needs beryl_pmif.symvers (same as the keys/VTP/RTC modules).
+PMIF_SYMVERS=${PMIF_SYMVERS:-"$REPO/prebuilt/modules/beryl_pmif.symvers"}
+[ -f "$PMIF_SYMVERS" ] || {
+    echo "missing $PMIF_SYMVERS: run scripts/build_beryl_pmif.sh first" >&2
+    exit 1
+}
+
 echo "== staging sources into $SCRATCH =="
 rm -rf "$SCRATCH"
 mkdir -p "$SCRATCH/wifi_port" "$SCRATCH/out/modules"
@@ -27,6 +35,7 @@ mkdir -p "$SCRATCH/wifi_port" "$SCRATCH/out/modules"
 cp -R "$REPO/drivers/btif_drv" "$REPO/drivers/mtk_wifi_shim" "$REPO/drivers/wmt_drv" \
       "$REPO/drivers/wmt_chrdev_wifi" "$REPO/drivers/compat_inc" "$SCRATCH/wifi_port/"
 cp -R "$REPO/drivers/wlan_gen4m" "$SCRATCH/wifi_port/wlan_gen4m"
+cp "$PMIF_SYMVERS" "$SCRATCH/out/modules/beryl_pmif.symvers"
 chmod -R u+w "$SCRATCH"
 
 echo "== building in container =="
@@ -88,6 +97,12 @@ WLAN_GEN4M_SYMVERS="/work/out/modules/wmt_drv.symvers \
     /work/out/modules/wmt_chrdev_wifi.symvers \
     /work/out/modules/mtk_wifi_shim.symvers"
 
+# wmt_drv exports/gets the AP PMIF helpers from beryl_pmif, alongside the
+# btif_drv and mtk_wifi_shim transport symbols.
+WMT_DRV_SYMVERS="/work/out/modules/btif_drv.symvers \
+    /work/out/modules/mtk_wifi_shim.symvers \
+    /work/out/modules/beryl_pmif.symvers"
+
 # transport/shims first: wmt_drv needs their symvers
 # wlan_gen4m modposts against the symbol versions of the other modules; a
 # partial build (only wlan_gen4m requested) would fail with "undefined!" errors
@@ -100,7 +115,7 @@ fi
 
 want btif_drv         && build_one btif_drv CONFIG_MTK_BTIF=m
 want mtk_wifi_shim    && build_one mtk_wifi_shim
-want wmt_drv          && build_one wmt_drv
+want wmt_drv          && build_one wmt_drv "" "" "$WMT_DRV_SYMVERS"
 want wmt_chrdev_wifi  && build_one wmt_chrdev_wifi
 want wlan_gen4m       && build_one wlan_gen4m "$WLAN_GEN4M_CFG" \
                           "$WLAN_GEN4M_KCFLAGS" "$WLAN_GEN4M_SYMVERS"

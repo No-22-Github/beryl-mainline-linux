@@ -1,5 +1,5 @@
 # Standalone mainline 7.4.0-rc6 Kbuild for wmt_drv.ko (MT6855 / MT6631 CONNAC 1.x)
-KBUILD_EXTRA_SYMBOLS := /work/out/modules/btif_drv.symvers /work/out/modules/mtk_wifi_shim.symvers
+KBUILD_EXTRA_SYMBOLS := /work/out/modules/btif_drv.symvers /work/out/modules/mtk_wifi_shim.symvers /work/out/modules/beryl_pmif.symvers
 
 ccflags-y += -I/work/wifi_port/compat_inc
 ccflags-y += -I/work/wifi_port/btif_drv/common/inc

@@ -1,0 +1,597 @@
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -731,9 +731,19 @@
+ 	  This driver can also be built as a module. If so, the module
+ 	  will be called "mt6370-charger".
++
++config MT6375_PMU
++	tristate "MediaTek MT6375 PMU shared I2C access"
++	depends on I2C
++	help
++	  Shared mutex-protected I2C access layer for the MT6375 PMU/charger
++	  block at slave address 0x34.  The built-in TCPC and battery drivers
++	  both operate this block, so their register read-modify-write
++	  sequences must be serialised.
+ 
+ config BATTERY_MT6375_BERYL
+ 	tristate "MediaTek MT6375 PMU battery/charger (beryl board)"
+ 	depends on I2C
++	select MT6375_PMU
+ 	help
+ 	  Minimal battery and charger driver for the MT6375 PMU block on the
+ 	  MediaTek MT6855 board (Xiaomi Redmi Note 14 5G).  It reads the
+diff --git a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -135,4 +135,5 @@
+ obj-$(CONFIG_FUEL_GAUGE_MM8013)	+= mm8013.o
+ obj-$(CONFIG_MACSMC_POWER)	+= macsmc-power.o
+ obj-$(CONFIG_CHARGER_MAX77759)	+= max77759_charger.o
++obj-$(CONFIG_MT6375_PMU)	+= mt6375_pmu.o
+ obj-$(CONFIG_BATTERY_MT6375_BERYL)	+= mt6375_beryl.o
+diff --git a/drivers/power/supply/mt6375_beryl.c b/drivers/power/supply/mt6375_beryl.c
+--- a/drivers/power/supply/mt6375_beryl.c
++++ b/drivers/power/supply/mt6375_beryl.c
+@@ -14,6 +14,7 @@
+  */
+ #include <linux/module.h>
+ #include <linux/i2c.h>
++#include <linux/mt6375_pmu.h>
+ #include <linux/power_supply.h>
+ #include <linux/platform_device.h>
+ #include <linux/of.h>
+@@ -53,56 +54,40 @@
+ 
+ static struct mt6375_batt *g_batt;
+ 
+-static int mt6375_read(struct mt6375_batt *b, u8 addr, u8 reg, void *buf, int len)
+-{
+-	struct i2c_msg msgs[2] = {
+-		{ .addr = addr, .flags = 0, .len = 1, .buf = &reg },
+-		{ .addr = addr, .flags = I2C_M_RD, .len = len, .buf = buf },
+-	};
+-
+-	if (i2c_transfer(b->adap, msgs, 2) != 2)
+-		return -EIO;
+-	return 0;
+-}
+-
+-static int mt6375_write(struct mt6375_batt *b, u8 addr, u8 reg, u8 val)
+-{
+-	u8 buf[2] = { reg, val };
+-	struct i2c_msg msg = { .addr = addr, .flags = 0, .len = 2, .buf = buf };
+-
+-	if (i2c_transfer(b->adap, &msg, 1) != 1)
+-		return -EIO;
+-	return 0;
+-}
+-
+-static int mt6375_read8(struct mt6375_batt *b, u8 addr, u8 reg, u8 *val)
+-{
+-	return mt6375_read(b, addr, reg, val, 1);
+-}
+-
+ static int mt6375_adc_raw(struct mt6375_batt *b, int chan, u8 result_reg, u16 *raw)
+ {
++	u8 cfg = (chan << 4) & 0xf0;
+ 	u8 v, d[2];
+ 	int i, ret;
+ 
+-	ret = mt6375_write(b, MT6375_PMU_ADDR, PMU_ADC_CFG3, (chan << 4) & 0xf0);
++	/*
++	 * The trigger, the conversion poll and the result read must not be
++	 * split, otherwise another 0x34 access could retrigger the ADC and
++	 * this sequence would sample the wrong channel.
++	 */
++	mt6375_pmu_lock_bus();
++
++	ret = mt6375_pmu_write_locked(b->adap, PMU_ADC_CFG3, &cfg, 1);
+ 	if (ret)
+-		return ret;
++		goto out;
+ 
+ 	for (i = 0; i < 50; i++) {
+-		ret = mt6375_read8(b, MT6375_PMU_ADDR, PMU_ADC_CFG3, &v);
++		ret = mt6375_pmu_read_locked(b->adap, PMU_ADC_CFG3, &v, 1);
+ 		if (ret)
+-			return ret;
++			goto out;
+ 		if (!(v & 0xf0))
+ 			break;
+ 		usleep_range(1000, 1500);
+ 	}
+ 
+-	ret = mt6375_read(b, MT6375_PMU_ADDR, result_reg, d, 2);
++	ret = mt6375_pmu_read_locked(b->adap, result_reg, d, 2);
+ 	if (ret)
+-		return ret;
++		goto out;
++
+ 	*raw = (d[0] << 8) | d[1];
+-	return 0;
++out:
++	mt6375_pmu_unlock_bus();
++	return ret;
+ }
+ 
+ static int adc_mv(struct mt6375_batt *b, int chan, int scale_uv)
+@@ -148,7 +133,7 @@
+ {
+ 	u8 v;
+ 
+-	if (mt6375_read8(b, MT6375_PMU_ADDR, PMU_CHG_TOP1, &v))
++	if (mt6375_pmu_read(b->adap, PMU_CHG_TOP1, &v, 1))
+ 		return -EIO;
+ 	return !!(v & CHG_TOP1_EN);
+ }
+@@ -272,18 +257,16 @@
+ 				   const char *buf, size_t count)
+ {
+ 	struct mt6375_batt *b = g_batt;
+-	u8 v;
+ 	int en, ret;
+ 
+ 	if (kstrtoint(buf, 0, &en))
+ 		return -EINVAL;
+-	ret = mt6375_read8(b, MT6375_PMU_ADDR, PMU_CHG_TOP1, &v);
+-	if (ret)
+-		return ret;
+-	v = en ? (v | CHG_TOP1_EN) : (v & ~CHG_TOP1_EN);
+-	ret = mt6375_write(b, MT6375_PMU_ADDR, PMU_CHG_TOP1, v);
++
++	ret = mt6375_pmu_update_bits(b->adap, PMU_CHG_TOP1, CHG_TOP1_EN,
++				     en ? CHG_TOP1_EN : 0);
+ 	if (ret)
+ 		return ret;
++
+ 	return count;
+ }
+ static DEVICE_ATTR_RW(charge_enable);
+@@ -326,7 +309,7 @@
+ 	if (!b->adap)
+ 		return -EPROBE_DEFER;
+ 
+-	ret = mt6375_read8(b, MT6375_PMU_ADDR, PMU_DEV_INFO, &dev_info);
++	ret = mt6375_pmu_read(b->adap, PMU_DEV_INFO, &dev_info, 1);
+ 	if (ret || (dev_info & 0xf0) != 0x70) {
+ 		pr_err("mt6375: not responding (ret=%d dev_info=%#x)\n", ret, dev_info);
+ 		i2c_put_adapter(b->adap);
+diff --git a/drivers/power/supply/mt6375_pmu.c b/drivers/power/supply/mt6375_pmu.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/power/supply/mt6375_pmu.c
+@@ -0,0 +1,150 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Shared MT6375 PMU/charger I2C access layer (slave address 0x34).
++ *
++ * The MT6375 TCPC driver and battery driver both drive the PMU/charger/ADC
++ * block through raw i2c_transfer() calls.  The I2C core serialises single
++ * transfers only, so their read-modify-write sequences can interleave.  Every
++ * access to 0x34 goes through this file and the one global mutex below.
++ */
++
++#include <linux/errno.h>
++#include <linux/i2c.h>
++#include <linux/kernel.h>
++#include <linux/lockdep.h>
++#include <linux/module.h>
++#include <linux/mt6375_pmu.h>
++#include <linux/mutex.h>
++#include <linux/string.h>
++
++#define MT6375_PMU_SLAVE_ADDR	0x34
++/* Largest write payload: the PMU interrupt bank at 0xd0..0xdf. */
++#define MT6375_PMU_MAX_WRITE	16
++
++static DEFINE_MUTEX(mt6375_pmu_lock);
++
++int mt6375_pmu_read_locked(struct i2c_adapter *adap, u8 reg, void *buf,
++			   size_t len)
++{
++	struct i2c_msg msgs[2] = {
++		{
++			.addr = MT6375_PMU_SLAVE_ADDR,
++			.flags = 0,
++			.len = 1,
++			.buf = &reg,
++		}, {
++			.addr = MT6375_PMU_SLAVE_ADDR,
++			.flags = I2C_M_RD,
++			.len = len,
++			.buf = buf,
++		},
++	};
++	int ret;
++
++	lockdep_assert_held(&mt6375_pmu_lock);
++
++	ret = i2c_transfer(adap, msgs, ARRAY_SIZE(msgs));
++	if (ret < 0)
++		return ret;
++
++	return ret == ARRAY_SIZE(msgs) ? 0 : -EIO;
++}
++EXPORT_SYMBOL_GPL(mt6375_pmu_read_locked);
++
++int mt6375_pmu_write_locked(struct i2c_adapter *adap, u8 reg, const void *buf,
++			    size_t len)
++{
++	u8 wbuf[MT6375_PMU_MAX_WRITE + 1];
++	struct i2c_msg msg = {
++		.addr = MT6375_PMU_SLAVE_ADDR,
++		.flags = 0,
++		.len = len + 1,
++		.buf = wbuf,
++	};
++	int ret;
++
++	lockdep_assert_held(&mt6375_pmu_lock);
++
++	if (len > MT6375_PMU_MAX_WRITE)
++		return -EINVAL;
++
++	wbuf[0] = reg;
++	memcpy(wbuf + 1, buf, len);
++
++	ret = i2c_transfer(adap, &msg, 1);
++	if (ret < 0)
++		return ret;
++
++	return ret == 1 ? 0 : -EIO;
++}
++EXPORT_SYMBOL_GPL(mt6375_pmu_write_locked);
++
++int mt6375_pmu_update_bits_locked(struct i2c_adapter *adap, u8 reg, u8 mask,
++				  u8 val)
++{
++	u8 tmp;
++	int ret;
++
++	lockdep_assert_held(&mt6375_pmu_lock);
++
++	ret = mt6375_pmu_read_locked(adap, reg, &tmp, 1);
++	if (ret)
++		return ret;
++
++	tmp = (tmp & ~mask) | (val & mask);
++
++	return mt6375_pmu_write_locked(adap, reg, &tmp, 1);
++}
++EXPORT_SYMBOL_GPL(mt6375_pmu_update_bits_locked);
++
++int mt6375_pmu_read(struct i2c_adapter *adap, u8 reg, void *buf, size_t len)
++{
++	int ret;
++
++	mutex_lock(&mt6375_pmu_lock);
++	ret = mt6375_pmu_read_locked(adap, reg, buf, len);
++	mutex_unlock(&mt6375_pmu_lock);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(mt6375_pmu_read);
++
++int mt6375_pmu_write(struct i2c_adapter *adap, u8 reg, const void *buf,
++		     size_t len)
++{
++	int ret;
++
++	mutex_lock(&mt6375_pmu_lock);
++	ret = mt6375_pmu_write_locked(adap, reg, buf, len);
++	mutex_unlock(&mt6375_pmu_lock);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(mt6375_pmu_write);
++
++int mt6375_pmu_update_bits(struct i2c_adapter *adap, u8 reg, u8 mask, u8 val)
++{
++	int ret;
++
++	mutex_lock(&mt6375_pmu_lock);
++	ret = mt6375_pmu_update_bits_locked(adap, reg, mask, val);
++	mutex_unlock(&mt6375_pmu_lock);
++
++	return ret;
++}
++EXPORT_SYMBOL_GPL(mt6375_pmu_update_bits);
++
++void mt6375_pmu_lock_bus(void)
++{
++	mutex_lock(&mt6375_pmu_lock);
++}
++EXPORT_SYMBOL_GPL(mt6375_pmu_lock_bus);
++
++void mt6375_pmu_unlock_bus(void)
++{
++	mutex_unlock(&mt6375_pmu_lock);
++}
++EXPORT_SYMBOL_GPL(mt6375_pmu_unlock_bus);
++
++MODULE_DESCRIPTION("MT6375 PMU shared I2C access layer");
++MODULE_LICENSE("GPL");
+diff --git a/drivers/usb/typec/tcpm/Kconfig b/drivers/usb/typec/tcpm/Kconfig
+--- a/drivers/usb/typec/tcpm/Kconfig
++++ b/drivers/usb/typec/tcpm/Kconfig
+@@ -49,6 +49,7 @@
+ config TYPEC_TCPCI_MT6375
+ 	tristate "MediaTek MT6375 Type-C driver"
+ 	depends on I2C
++	select MT6375_PMU
+ 	help
+ 	  MediaTek MT6375 is a multi-functional IC that includes USB
+ 	  Type-C.  Its TCPC register block is on a separate I2C slave
+diff --git a/drivers/usb/typec/tcpm/tcpci_mt6375.c b/drivers/usb/typec/tcpm/tcpci_mt6375.c
+--- a/drivers/usb/typec/tcpm/tcpci_mt6375.c
++++ b/drivers/usb/typec/tcpm/tcpci_mt6375.c
+@@ -32,6 +32,7 @@
+ #include <linux/interrupt.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
++#include <linux/mt6375_pmu.h>
+ #include <linux/of.h>
+ #include <linux/pm_wakeirq.h>
+ #include <linux/regmap.h>
+@@ -155,75 +156,6 @@
+ 	struct delayed_work poll_work;
+ };
+ 
+-static int mt6375_pmu_read(struct mt6375_tcpc *priv, u8 reg, void *buf,
+-			   size_t len)
+-{
+-	struct i2c_msg msgs[2] = {
+-		{
+-			.addr = MT6375_PMU_I2C_ADDR,
+-			.flags = 0,
+-			.len = 1,
+-			.buf = &reg,
+-		}, {
+-			.addr = MT6375_PMU_I2C_ADDR,
+-			.flags = I2C_M_RD,
+-			.len = len,
+-			.buf = buf,
+-		},
+-	};
+-	int ret;
+-
+-	ret = i2c_transfer(priv->client->adapter, msgs, ARRAY_SIZE(msgs));
+-	if (ret < 0)
+-		return ret;
+-
+-	return ret == ARRAY_SIZE(msgs) ? 0 : -EIO;
+-}
+-
+-static int mt6375_pmu_write(struct mt6375_tcpc *priv, u8 reg, const void *buf,
+-			    size_t len)
+-{
+-	u8 wbuf[1 + MT6375_PMU_IRQ_REGS];
+-	struct i2c_msg msg = {
+-		.addr = MT6375_PMU_I2C_ADDR,
+-		.flags = 0,
+-		.len = len + 1,
+-		.buf = wbuf,
+-	};
+-	int ret;
+-
+-	if (WARN_ON(len > MT6375_PMU_IRQ_REGS))
+-		return -EINVAL;
+-
+-	wbuf[0] = reg;
+-	memcpy(wbuf + 1, buf, len);
+-
+-	ret = i2c_transfer(priv->client->adapter, &msg, 1);
+-	if (ret < 0)
+-		return ret;
+-
+-	return ret == 1 ? 0 : -EIO;
+-}
+-
+-static int mt6375_pmu_write8(struct mt6375_tcpc *priv, u8 reg, u8 val)
+-{
+-	return mt6375_pmu_write(priv, reg, &val, 1);
+-}
+-
+-static int mt6375_pmu_update_bits(struct mt6375_tcpc *priv, u8 reg, u8 mask,
+-				  u8 val)
+-{
+-	u8 tmp;
+-	int ret;
+-
+-	ret = mt6375_pmu_read(priv, reg, &tmp, 1);
+-	if (ret)
+-		return ret;
+-
+-	tmp = (tmp & ~mask) | (val & mask);
+-	return mt6375_pmu_write8(priv, reg, tmp);
+-}
+-
+ /*
+  * The vendor MFD masks the whole PMU IRQ bank at probe and lets each child
+  * unmask its own event.  There is no mainline MFD, so do the same here:
+@@ -235,13 +167,14 @@
+ 
+ 	memset(mask, 0xff, sizeof(mask));
+ 
+-	return mt6375_pmu_write(priv, MT6375_PMU_REG_IRQ_MASK0, mask,
+-				sizeof(mask));
++	return mt6375_pmu_write(priv->client->adapter, MT6375_PMU_REG_IRQ_MASK0,
++				mask, sizeof(mask));
+ }
+ 
+ static int mt6375_pmu_unmask_pd_evt(struct mt6375_tcpc *priv)
+ {
+-	return mt6375_pmu_update_bits(priv, MT6375_PMU_REG_PD_EVT_MASK,
++	return mt6375_pmu_update_bits(priv->client->adapter,
++				      MT6375_PMU_REG_PD_EVT_MASK,
+ 				      MT6375_PMU_PD_EVT_BIT, 0);
+ }
+ 
+@@ -505,53 +438,73 @@
+ 	};
+ 	static const u8 buck[] = { 0x40, 0x00, 0x40, 0x80 };
+ 	static const u8 boost_val[] = { 0x00, 0x03, 0xc0, 0x00 };
+-	int i, ret;
+-
+-	ret = mt6375_pmu_write8(priv, MT6375_PMU_REG_TM_PAS_CODE1, 0x69);
++	struct i2c_adapter *adap = priv->client->adapter;
++	const u8 pas_unlock = 0x69;
++	const u8 pas_lock = 0x00;
++	int i, ret, ret2;
++
++	/*
++	 * The bias registers are only writable while the engineering pass
++	 * code is unlocked, so the whole unlock/update/relock sequence must
++	 * be one critical section: an ADC trigger from the battery driver
++	 * must not land inside the unlock window.
++	 */
++	mt6375_pmu_lock_bus();
++
++	ret = mt6375_pmu_write_locked(adap, MT6375_PMU_REG_TM_PAS_CODE1,
++				      &pas_unlock, sizeof(pas_unlock));
+ 	if (ret)
+-		return ret;
++		goto out;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+-		ret = mt6375_pmu_update_bits(priv, regs[i], msks[i],
+-					     boost ? boost_val[i] : buck[i]);
++		ret = mt6375_pmu_update_bits_locked(adap, regs[i], msks[i],
++						    boost ? boost_val[i] :
++						    buck[i]);
+ 		if (ret)
+ 			break;
+ 	}
+ 
+-	mt6375_pmu_write8(priv, MT6375_PMU_REG_TM_PAS_CODE1, 0x00);
++	ret2 = mt6375_pmu_write_locked(adap, MT6375_PMU_REG_TM_PAS_CODE1,
++				      &pas_lock, sizeof(pas_lock));
++	if (!ret)
++		ret = ret2;
++out:
++	mt6375_pmu_unlock_bus();
+ 	return ret;
+ }
+ 
+ static int mt6375_otg_enable(struct mt6375_tcpc *priv)
+ {
++	struct i2c_adapter *adap = priv->client->adapter;
+ 	int ret;
+ 
+ 	ret = mt6375_otg_set_boost(priv, true);
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = mt6375_pmu_update_bits(priv, MT6375_PMU_REG_OTG_V,
++	ret = mt6375_pmu_update_bits(adap, MT6375_PMU_REG_OTG_V,
+ 				     MT6375_MSK_OTG_CV,
+ 				     MT6375_OTG_VSEL_5V0);
+ 	if (ret)
+ 		return ret;
+ 
+-	ret = mt6375_pmu_update_bits(priv, MT6375_PMU_REG_OTG_C,
++	ret = mt6375_pmu_update_bits(adap, MT6375_PMU_REG_OTG_C,
+ 				     MT6375_MSK_OTG_CC,
+ 				     MT6375_OTG_CSEL_1A8);
+ 	if (ret)
+ 		return ret;
+ 
+-	return mt6375_pmu_update_bits(priv, MT6375_PMU_REG_CHG_TOP1,
++	return mt6375_pmu_update_bits(adap, MT6375_PMU_REG_CHG_TOP1,
+ 				      MT6375_MSK_OTG_EN, MT6375_MSK_OTG_EN);
+ }
+ 
+ static int mt6375_otg_disable(struct mt6375_tcpc *priv)
+ {
++	struct i2c_adapter *adap = priv->client->adapter;
+ 	int ret, ret2;
+ 
+ 	ret = mt6375_otg_set_boost(priv, false);
+-	ret2 = mt6375_pmu_update_bits(priv, MT6375_PMU_REG_CHG_TOP1,
++	ret2 = mt6375_pmu_update_bits(adap, MT6375_PMU_REG_CHG_TOP1,
+ 				      MT6375_MSK_OTG_EN, 0);
+ 	return ret ? ret : ret2;
+ }
+@@ -594,11 +547,12 @@
+ static irqreturn_t mt6375_irq(int irq, void *dev_id)
+ {
+ 	struct mt6375_tcpc *priv = dev_id;
++	struct i2c_adapter *adap = priv->client->adapter;
+ 	u8 evt[MT6375_PMU_IRQ_REGS];
+ 	int i, ret;
+ 
+ 	for (i = 0; i < 4; i++) {
+-		ret = mt6375_pmu_read(priv, MT6375_PMU_REG_IRQ0, evt,
++		ret = mt6375_pmu_read(adap, MT6375_PMU_REG_IRQ0, evt,
+ 				      sizeof(evt));
+ 		if (ret)
+ 			break;
+@@ -610,7 +564,7 @@
+ 		 * Write-1-to-clear.  This acks charger/ADC events that have no
+ 		 * mainline consumer as well; the vendor MFD does the same.
+ 		 */
+-		mt6375_pmu_write(priv, MT6375_PMU_REG_IRQ0, evt, sizeof(evt));
++		mt6375_pmu_write(adap, MT6375_PMU_REG_IRQ0, evt, sizeof(evt));
+ 
+ 		tcpci_irq(priv->tcpci);
+ 
+@@ -709,7 +663,8 @@
+ 		return dev_err_probe(dev, ret, "failed to reset TCPC\n");
+ 
+ 	/* Do not leave the OTG boost on if the bootloader enabled it. */
+-	ret = mt6375_pmu_read(priv, MT6375_PMU_REG_CHG_TOP1, &top1, 1);
++	ret = mt6375_pmu_read(priv->client->adapter, MT6375_PMU_REG_CHG_TOP1,
++			      &top1, 1);
+ 	if (!ret && (top1 & MT6375_MSK_OTG_EN)) {
+ 		dev_warn(dev, "OTG boost was left enabled, turning it off\n");
+ 		mt6375_otg_disable(priv);
+diff --git a/include/linux/mt6375_pmu.h b/include/linux/mt6375_pmu.h
+new file mode 100644
+--- /dev/null
++++ b/include/linux/mt6375_pmu.h
+@@ -0,0 +1,44 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * MT6375 PMU/charger shared I2C access layer.
++ *
++ * The MT6375 exposes several functional blocks on distinct I2C slave
++ * addresses.  The PMU/charger/ADC block lives at address 0x34 and is used by
++ * two independent drivers: the TCPC driver (drivers/usb/typec/tcpm/
++ * tcpci_mt6375.c), which is bound to the TCPC block at 0x4e but toggles the
++ * OTG boost and acks the interrupt bank through 0x34, and the battery driver
++ * (drivers/power/supply/mt6375_beryl.c), which samples the charger ADC and
++ * controls charge enable.
++ *
++ * i2c_transfer() only serialises individual bus transactions, so a
++ * read-modify-write sequence split over two transfers can be interleaved with
++ * the other driver's accesses.  Every access to 0x34 must therefore go
++ * through this layer, which serialises them with one global mutex.
++ *
++ * The *_locked variants assume that the caller already holds the mutex
++ * through mt6375_pmu_lock_bus()/mt6375_pmu_unlock_bus(); they are used to
++ * keep multi-transfer sequences (the OTG boost pass-code window, the ADC
++ * trigger/poll/read sequence) atomic.
++ */
++#ifndef _LINUX_MT6375_PMU_H
++#define _LINUX_MT6375_PMU_H
++
++#include <linux/i2c.h>
++#include <linux/types.h>
++
++int mt6375_pmu_read(struct i2c_adapter *adap, u8 reg, void *buf, size_t len);
++int mt6375_pmu_write(struct i2c_adapter *adap, u8 reg, const void *buf,
++		     size_t len);
++int mt6375_pmu_update_bits(struct i2c_adapter *adap, u8 reg, u8 mask, u8 val);
++
++void mt6375_pmu_lock_bus(void);
++void mt6375_pmu_unlock_bus(void);
++
++int mt6375_pmu_read_locked(struct i2c_adapter *adap, u8 reg, void *buf,
++			   size_t len);
++int mt6375_pmu_write_locked(struct i2c_adapter *adap, u8 reg, const void *buf,
++			    size_t len);
++int mt6375_pmu_update_bits_locked(struct i2c_adapter *adap, u8 reg, u8 mask,
++				  u8 val);
++
++#endif /* _LINUX_MT6375_PMU_H */

@@ -28,6 +28,7 @@
 #include <linux/memblock.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
+#include <beryl_pmif.h>
 #include "connsys_debug_utility.h"
 #ifdef CONFIG_MTK_CONNSYS_DEDICATED_LOG_PATH
 #include "fw_log_wmt.h"
@@ -1300,18 +1301,13 @@ static VOID consys_hw_vcn33_primary_legacy_mode_enable(VOID)
 #endif
 
 #if CONSYS_PMIC_CTRL_ENABLE
-/* ---- Direct MT6855 SPMI PMIF helper for MT6363 (SID 4) & MT6369 (SID 5) ---- */
-#define MT6855_PMIF_BASE		0x1c804000
-#define MT6855_PMIF_SWINF2_ACC		0x0880
-#define MT6855_PMIF_SWINF2_WDATA	0x0884
-#define MT6855_PMIF_SWINF2_RDATA	0x0894
-#define MT6855_PMIF_SWINF2_VLD_CLR	0x08A4
-#define MT6855_PMIF_SWINF2_STA		0x08A8
-#define MT6855_PMIF_SWINF_IDLE		0x00
-#define MT6855_PMIF_SWINF_WFVLDCLR	0x06
-#define MT6855_PMIF_GET_SWINF(x)	(((x) >> 1) & 0x7)
-#define MT6855_PMIF_CMD_EXT_REG_LONG	3
-
+/* ---- PMIC access helpers for MT6363 (SID 4), MT6369 (SID 5) & MT6685 (SID 9) ----
+ * The AP PMIF SWINF2 channel at 0x1c804000 is shared with mt6363_keys,
+ * mt6369_vtp and mt6685_rtc.  The shared beryl_pmif module owns the only
+ * ioremap and the only channel lock, so every transaction below is issued
+ * through it; there is no local mapping, FSM polling or private spinlock left
+ * in this file.
+ */
 #define MT6363_SID			0x04
 #define MT6363_LDO_VRFIO18_EN_ADDR	0x1bcd
 #define MT6363_LDO_VCN13_EN_ADDR	0x1d07
@@ -1324,89 +1320,14 @@ static VOID consys_hw_vcn33_primary_legacy_mode_enable(VOID)
 #define MT6685_DCXO_EXTBUF12_CW0	0x07a5 /* XO_CONCK1: [1:0]=mode, [2]=EN_M */
 #define MT6685_DCXO_EXTBUF13_CW0	0x07a6 /* XO_CONCK2: [1:0]=mode, [2]=EN_M */
 
-static void __iomem *g_mt6855_pmif_base;
-static DEFINE_SPINLOCK(g_mt6855_pmif_lock);
-
-static void __iomem *mt6855_pmif_get_base(void)
-{
-	if (!g_mt6855_pmif_base)
-		g_mt6855_pmif_base = ioremap(MT6855_PMIF_BASE, 0x1000);
-	return g_mt6855_pmif_base;
-}
-
 static int mt6855_spmi_read_byte(u8 sid, u16 addr, u8 *val)
 {
-	void __iomem *base = mt6855_pmif_get_base();
-	unsigned long flags;
-	u32 sta;
-	int i;
-
-	if (!base)
-		return -ENOMEM;
-
-	spin_lock_irqsave(&g_mt6855_pmif_lock, flags);
-	for (i = 0; i < 1000; i++) {
-		sta = readl(base + MT6855_PMIF_SWINF2_STA);
-		if (MT6855_PMIF_GET_SWINF(sta) == MT6855_PMIF_SWINF_IDLE)
-			break;
-		udelay(10);
-	}
-	if (i >= 1000) {
-		if (MT6855_PMIF_GET_SWINF(sta) == MT6855_PMIF_SWINF_WFVLDCLR)
-			writel(1, base + MT6855_PMIF_SWINF2_VLD_CLR);
-		spin_unlock_irqrestore(&g_mt6855_pmif_lock, flags);
-		return -ETIMEDOUT;
-	}
-
-	writel((MT6855_PMIF_CMD_EXT_REG_LONG << 30) | ((u32)sid << 24) | addr,
-	       base + MT6855_PMIF_SWINF2_ACC);
-
-	for (i = 0; i < 1000; i++) {
-		sta = readl(base + MT6855_PMIF_SWINF2_STA);
-		if (MT6855_PMIF_GET_SWINF(sta) == MT6855_PMIF_SWINF_WFVLDCLR)
-			break;
-		udelay(10);
-	}
-	if (i >= 1000) {
-		spin_unlock_irqrestore(&g_mt6855_pmif_lock, flags);
-		return -ETIMEDOUT;
-	}
-
-	*val = readl(base + MT6855_PMIF_SWINF2_RDATA) & 0xFF;
-	writel(1, base + MT6855_PMIF_SWINF2_VLD_CLR);
-	spin_unlock_irqrestore(&g_mt6855_pmif_lock, flags);
-	return 0;
+	return beryl_pmif_read8(sid, addr, val);
 }
 
 static int mt6855_spmi_write_byte(u8 sid, u16 addr, u8 val)
 {
-	void __iomem *base = mt6855_pmif_get_base();
-	unsigned long flags;
-	u32 sta;
-	int i;
-
-	if (!base)
-		return -ENOMEM;
-
-	spin_lock_irqsave(&g_mt6855_pmif_lock, flags);
-	for (i = 0; i < 1000; i++) {
-		sta = readl(base + MT6855_PMIF_SWINF2_STA);
-		if (MT6855_PMIF_GET_SWINF(sta) == MT6855_PMIF_SWINF_IDLE)
-			break;
-		udelay(10);
-	}
-	if (i >= 1000) {
-		if (MT6855_PMIF_GET_SWINF(sta) == MT6855_PMIF_SWINF_WFVLDCLR)
-			writel(1, base + MT6855_PMIF_SWINF2_VLD_CLR);
-		spin_unlock_irqrestore(&g_mt6855_pmif_lock, flags);
-		return -ETIMEDOUT;
-	}
-
-	writel((u32)val, base + MT6855_PMIF_SWINF2_WDATA);
-	writel((MT6855_PMIF_CMD_EXT_REG_LONG << 30) | BIT(29) |
-	       ((u32)sid << 24) | addr, base + MT6855_PMIF_SWINF2_ACC);
-	spin_unlock_irqrestore(&g_mt6855_pmif_lock, flags);
-	return 0;
+	return beryl_pmif_write8(sid, addr, val);
 }
 
 static int mt6855_spmi_ldo_ctrl(u8 sid, u16 addr, bool enable, const char *name)
@@ -1436,10 +1357,7 @@ static int mt6855_spmi_ldo_ctrl(u8 sid, u16 addr, bool enable, const char *name)
 
 static void mt6855_spmi_update_bits(u8 sid, u16 addr, u8 mask, u8 val)
 {
-	u8 cur = 0;
-
-	if (mt6855_spmi_read_byte(sid, addr, &cur) == 0)
-		mt6855_spmi_write_byte(sid, addr, (cur & ~mask) | (val & mask));
+	beryl_pmif_update_bits(sid, addr, mask, val);
 }
 
 static void mt6855_spmi_pmic_rc_init(void)

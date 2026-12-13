@@ -6,8 +6,10 @@ FocalTech FT3519T touch controller (`vtouch-supply`).
 
 Mainline has no MT6855 SPMI controller and no MT6369 MFD/regulator driver.
 This module therefore drives the PMIC over the AP PMIF SWINF2 byte channel at
-`0x1c804000`, the same path already used by `wmt_drv`, `mt6685_rtc` and
-`mt6363_keys`.  No regmap, no SPMI framework.
+`0x1c804000` through the shared `beryl_pmif` module (`drivers/beryl_pmif/`).
+That module owns the single ioremap and the single channel spinlock used by
+all four PMIF users (`mt6369_vtp`, `mt6363_keys`, `mt6685_rtc`, `wmt_drv`).
+No regmap, no SPMI framework, and no dependency on the Wi-Fi stack.
 
 ## Register facts
 
@@ -38,7 +40,8 @@ Voltage table (selector = index), from the vendor
 - `get_voltage_sel` / `set_voltage_sel` / `list_voltage`: table above,
   `vsel` = selector, `0x1da5[3:0]`.
 - Writes are read back and retried because the PMIF channel is shared with
-  the key poller, the RTC and `wmt_drv`.
+  the key poller, the RTC and `wmt_drv`; `beryl_pmif` serialises the byte
+  transactions, but a transient bus timeout still deserves a retry.
 
 ## DT
 
@@ -67,8 +70,9 @@ swallows `-EPROBE_DEFER`).
 ## Build and load
 
 ```sh
+scripts/build_beryl_pmif.sh          # once -> prebuilt/modules/beryl_pmif.symvers
 scripts/build_mt6369_vtp.sh          # -> prebuilt/modules/mt6369_vtp.ko
-modprobe mt6369_vtp                  # honours the wmt_drv softdep
+modprobe mt6369_vtp                  # honours the beryl_pmif softdep
 ```
 
 ## Test

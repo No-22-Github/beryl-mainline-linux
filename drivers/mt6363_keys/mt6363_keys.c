@@ -4,10 +4,10 @@
  *
  * Mainline 7.4 has no MT6855 SPMI controller and no MT6363 MFD driver, so the
  * PMIC key block cannot be reached through regmap or through the PMIC
- * interrupt domain.  The AP PMIF block at 0x1c804000 is, however, already
- * initialised by wmt_drv (the MT6685 RTC driver uses the very same path), so
- * this module polls the MT6363 TOPSTATUS register over the AP SWINF2 channel
- * and reports only:
+ * interrupt domain.  The AP PMIF block at 0x1c804000 is already initialised
+ * by LK, and the shared beryl_pmif module arbitrates the SWINF2 channel used
+ * by wmt_drv, mt6685_rtc, mt6369_vtp and this module, so this module polls
+ * the MT6363 TOPSTATUS register over that channel and reports only:
  *
  *   KEY_POWER     (116) - MT6363 PWRKEY_DEB
  *   KEY_VOLUMEUP  (115) - MT6363 HOMEKEY_DEB
@@ -35,41 +35,27 @@
  * mt6685_rtc driver.  No W1C clear of the PMIC status is required because
  * TOPSTATUS is a level register and the PSC latches are left untouched.
  *
- * PMIF sharing: wmt_drv, mt6685_rtc and this module all drive the same
- * SWINF2 channel, each with a private lock.  A module-local mutex serialises
- * our own polls; before each transaction the channel FSM is checked and the
- * poll is skipped (retried on the next tick) when another user owns it.
- * A tiny IDLE-check-to-issue race with mt6685_rtc/wmt_drv remains; in
- * practice the RTC is only touched at probe and at shutdown.
+ * PMIF sharing: all four users (wmt_drv, mt6685_rtc, mt6369_vtp and this
+ * module) now go through drivers/beryl_pmif, which owns the only SWINF2
+ * ioremap and channel lock.  A poll can therefore no longer race another
+ * module between the IDLE check and the ACC write.
  */
 #include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/errno.h>
 #include <linux/init.h>
 #include <linux/input.h>
-#include <linux/io.h>
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
-#include <linux/mutex.h>
 #include <linux/printk.h>
 #include <linux/slab.h>
 #include <linux/types.h>
 #include <linux/workqueue.h>
 
-#define DRV_NAME			"mt6363_keys"
+#include "beryl_pmif.h"
 
-/* AP PMIF block (same values as drivers/mt6685_rtc/mt6685_rtc.c). */
-#define MT6855_PMIF_BASE		0x1c804000
-#define PMIF_SWINF2_ACC			0x0880
-#define PMIF_SWINF2_WDATA		0x0884
-#define PMIF_SWINF2_RDATA		0x0894
-#define PMIF_SWINF2_VLD_CLR		0x08a4
-#define PMIF_SWINF2_STA			0x08a8
-#define PMIF_SWINF_IDLE			0x00
-#define PMIF_SWINF_WFVLDCLR		0x06
-#define PMIF_GET_SWINF(x)		(((x) >> 1) & 0x7)
-#define PMIF_CMD_EXT_REG_LONG		3
+#define DRV_NAME			"mt6363_keys"
 
 /* MT6363 slave ID and key-status register. */
 #define MT6363_SID			0x04
@@ -79,11 +65,6 @@
 #define MT6363_TOPSTATUS_PWRKEY_BIT	1
 #define MT6363_TOPSTATUS_HOMEKEY_BIT	3
 #define MT6363_TOPSTATUS_CHRDET_BIT	2
-
-/* 10 us per FSM poll: 2 ms to acquire the channel, 10 ms for the answer. */
-#define PMIF_IDLE_TRIES			200
-#define PMIF_XFER_TRIES			1000
-#define PMIF_POLL_US			10
 
 struct mt6363_key {
 	const char *name;
@@ -95,8 +76,6 @@ struct mt6363_key {
 struct mt6363_keys {
 	struct input_dev *input;
 	struct delayed_work poll_work;
-	struct mutex pmif_lock;		/* serialises our own transactions */
-	void __iomem *pmif;
 	struct mt6363_key power;
 	struct mt6363_key home;
 	u8 raw_last;
@@ -140,60 +119,6 @@ MODULE_PARM_DESC(error_count, "Polls that timed out on the PMIF FSM");
 
 static struct mt6363_keys *mt6363_keys_global;
 
-/*
- * One byte read from (sid, addr) over SWINF2, using the same protocol as the
- * mt6685_rtc and wmt_drv helpers.  Returns -EBUSY when another PMIF user owns
- * the channel: the caller must just try again on the next poll tick.
- */
-static int mt6363_pmif_rd8(struct mt6363_keys *keys, u8 sid, u16 addr, u8 *val)
-{
-	unsigned int i;
-	u32 sta = 0;
-	int ret = -EBUSY;
-
-	mutex_lock(&keys->pmif_lock);
-
-	for (i = 0; i < PMIF_IDLE_TRIES; i++) {
-		sta = readl(keys->pmif + PMIF_SWINF2_STA);
-		if (PMIF_GET_SWINF(sta) == PMIF_SWINF_IDLE)
-			break;
-		udelay(PMIF_POLL_US);
-	}
-	if (i == PMIF_IDLE_TRIES)
-		goto out;		/* -EBUSY: another master is using it */
-
-	writel(((u32)PMIF_CMD_EXT_REG_LONG << 30) | ((u32)sid << 24) | addr,
-	       keys->pmif + PMIF_SWINF2_ACC);
-
-	for (i = 0; i < PMIF_XFER_TRIES; i++) {
-		sta = readl(keys->pmif + PMIF_SWINF2_STA);
-		if (PMIF_GET_SWINF(sta) == PMIF_SWINF_WFVLDCLR)
-			break;
-		udelay(PMIF_POLL_US);
-	}
-	if (i == PMIF_XFER_TRIES) {
-		/*
-		 * Our own read timed out: if the answer arrived late and left
-		 * the channel waiting for the AP ack, drop it, otherwise every
-		 * later poll would see a non-idle FSM and skip forever.
-		 */
-		sta = readl(keys->pmif + PMIF_SWINF2_STA);
-		if (PMIF_GET_SWINF(sta) == PMIF_SWINF_WFVLDCLR)
-			writel(1, keys->pmif + PMIF_SWINF2_VLD_CLR);
-		ret = -ETIMEDOUT;
-		goto out;
-	}
-
-	*val = readl(keys->pmif + PMIF_SWINF2_RDATA) & 0xff;
-	/* AP-side acknowledge only; no PMIC register is written. */
-	writel(1, keys->pmif + PMIF_SWINF2_VLD_CLR);
-	ret = 0;
-
-out:
-	mutex_unlock(&keys->pmif_lock);
-	return ret;
-}
-
 static void mt6363_report(struct mt6363_keys *keys, struct mt6363_key *key,
 			  bool pressed)
 {
@@ -220,27 +145,6 @@ static void mt6363_report(struct mt6363_keys *keys, struct mt6363_key *key,
 	pr_info(DRV_NAME ": %s %s\n", key->name, pressed ? "pressed" : "released");
 }
 
-static void mt6363_pmif_recover(struct mt6363_keys *keys)
-{
-	u32 sta;
-
-	mutex_lock(&keys->pmif_lock);
-	sta = readl(keys->pmif + PMIF_SWINF2_STA);
-	if (PMIF_GET_SWINF(sta) == PMIF_SWINF_WFVLDCLR) {
-		/*
-		 * A legitimate transaction on this channel completes in
-		 * microseconds.  A valid flag still set after ~125 ms of
-		 * consecutive busy polls is an orphan (late answer to a read
-		 * whose master gave up); acknowledge it so the channel can go
-		 * back to IDLE.
-		 */
-		pr_warn(DRV_NAME ": clearing orphaned SWINF2 valid flag (STA=0x%08x)\n",
-			sta);
-		writel(1, keys->pmif + PMIF_SWINF2_VLD_CLR);
-	}
-	mutex_unlock(&keys->pmif_lock);
-}
-
 static void mt6363_poll(struct work_struct *work)
 {
 	struct mt6363_keys *keys =
@@ -249,7 +153,7 @@ static void mt6363_poll(struct work_struct *work)
 	unsigned int delay_ms;
 	int ret;
 
-	ret = mt6363_pmif_rd8(keys, MT6363_SID, MT6363_TOPSTATUS, &status);
+	ret = beryl_pmif_read8(MT6363_SID, MT6363_TOPSTATUS, &status);
 	if (!ret) {
 		u8 pwr_mask = BIT(pwrkey_bit & 0x7);
 		u8 home_mask = BIT(homekey_bit & 0x7);
@@ -274,10 +178,7 @@ static void mt6363_poll(struct work_struct *work)
 	} else if (ret == -EBUSY) {
 		keys->busy_polls++;
 		busy_count = keys->busy_polls;
-		if (++keys->busy_streak >= 5) {
-			mt6363_pmif_recover(keys);
-			keys->busy_streak = 0;
-		}
+		keys->busy_streak = 0;
 		if (debug)
 			pr_info_ratelimited(DRV_NAME ": PMIF busy, poll skipped\n");
 	} else {
@@ -302,11 +203,6 @@ static void mt6363_keys_free(struct mt6363_keys *keys)
 		input_unregister_device(keys->input);
 		keys->input = NULL;
 	}
-	if (keys->pmif) {
-		iounmap(keys->pmif);
-		keys->pmif = NULL;
-	}
-	mutex_destroy(&keys->pmif_lock);
 	kfree(keys);
 }
 
@@ -334,30 +230,20 @@ static int __init mt6363_keys_init(void)
 	if (!keys)
 		return -ENOMEM;
 
-	mutex_init(&keys->pmif_lock);
-
-	keys->pmif = ioremap(MT6855_PMIF_BASE, 0x1000);
-	if (!keys->pmif) {
-		ret = -ENOMEM;
-		goto err_free;
-	}
-
 	/*
-	 * wmt_drv brings the PMIF/VLP clocks up.  With the intended
-	 * "softdep mt6363_keys pre: wmt_drv" this succeeds on the first try;
-	 * a few retries absorb a just-finished modprobe of wmt_drv.
+	 * beryl_pmif is pulled in by the symbol dependency (and the explicit
+	 * softdep); a few retries just absorb a concurrent module load.
 	 */
 	for (i = 0; i < 5; i++) {
-		ret = mt6363_pmif_rd8(keys, MT6363_SID, MT6363_TOPSTATUS,
-				      &status);
+		ret = beryl_pmif_read8(MT6363_SID, MT6363_TOPSTATUS, &status);
 		if (!ret)
 			break;
 		msleep(20);
 	}
 	if (ret) {
-		pr_err(DRV_NAME ": cannot read MT6363 TOPSTATUS (%d); is wmt_drv loaded and the PMIF initialised?\n",
+		pr_err(DRV_NAME ": cannot read MT6363 TOPSTATUS (%d); is beryl_pmif loaded?\n",
 		       ret);
-		goto err_unmap;
+		goto err_free;
 	}
 
 	keys->power.name = "KEY_POWER";
@@ -368,7 +254,7 @@ static int __init mt6363_keys_init(void)
 	keys->input = input_allocate_device();
 	if (!keys->input) {
 		ret = -ENOMEM;
-		goto err_unmap;
+		goto err_free;
 	}
 	keys->input->name = "mt6363-pmic-keys";
 	keys->input->phys = "mt6363-keys/input0";
@@ -385,7 +271,7 @@ static int __init mt6363_keys_init(void)
 		pr_err(DRV_NAME ": input_register_device failed (%d)\n", ret);
 		input_free_device(keys->input);
 		keys->input = NULL;
-		goto err_unmap;
+		goto err_free;
 	}
 
 	INIT_DELAYED_WORK(&keys->poll_work, mt6363_poll);
@@ -403,10 +289,7 @@ static int __init mt6363_keys_init(void)
 	schedule_delayed_work(&keys->poll_work, msecs_to_jiffies(poll_ms));
 	return 0;
 
-err_unmap:
-	iounmap(keys->pmif);
 err_free:
-	mutex_destroy(&keys->pmif_lock);
 	kfree(keys);
 	return ret;
 }
@@ -427,7 +310,7 @@ static void __exit mt6363_keys_exit(void)
 module_init(mt6363_keys_init);
 module_exit(mt6363_keys_exit);
 
-MODULE_SOFTDEP("pre: wmt_drv");
+MODULE_SOFTDEP("pre: beryl_pmif");
 MODULE_DESCRIPTION("MT6363 PMIC power/volume-up key poller (MT6855 beryl)");
 MODULE_AUTHOR("beryl mainline port");
 MODULE_LICENSE("GPL");

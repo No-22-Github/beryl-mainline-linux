@@ -3,34 +3,30 @@
  * Minimal MT6685 RTC driver for beryl (MT6855).
  *
  * The MT6685 sits on SPMI (SID 9) behind the AP PMIF block.  Mainline has no
- * SPMI controller for MT6855 yet, so this driver talks to the PMIF registers
- * directly, using the same byte-level transaction sequence that the ported
- * wmt_drv uses (and that has been proven on this board for MT6363/MT6369/
- * MT6685 accesses).
+ * SPMI controller for MT6855 yet, so this driver reaches the PMIC through the
+ * byte-level SWINF2 transaction helpers exported by the shared beryl_pmif
+ * module (the same path and sequence proven on this board for MT6363, MT6369
+ * and MT6685 accesses).
+ *
+ * PMIF sharing: all four users (wmt_drv, mt6363_keys, mt6369_vtp and this
+ * module) now go through drivers/beryl_pmif, which owns the only SWINF2
+ * ioremap and channel lock.  There is no per-module PMIF mapping or lock here;
+ * the module-local rtc_lock below only serialises this driver's multi-step
+ * mclk/trigger sequences with respect to itself.
  *
  * Register layout and the read/set protocol come from MediaTek's downstream
  * drivers/rtc/rtc-mt6685.c.  Only read_time/set_time are implemented; alarms,
  * power-off alarms and EOSC calibration are left for later.
  */
+#include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/err.h>
-#include <linux/io.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/rtc.h>
-#include <linux/spinlock.h>
 
-#define MT6855_PMIF_BASE		0x1c804000
-#define PMIF_SWINF2_ACC			0x0880
-#define PMIF_SWINF2_WDATA		0x0884
-#define PMIF_SWINF2_RDATA		0x0894
-#define PMIF_SWINF2_VLD_CLR		0x08a4
-#define PMIF_SWINF2_STA			0x08a8
-#define PMIF_SWINF_IDLE			0x00
-#define PMIF_SWINF_WFVLDCLR		0x06
-#define PMIF_GET_SWINF(x)		(((x) >> 1) & 0x7)
-#define PMIF_CMD_EXT_REG_LONG		3
+#include "beryl_pmif.h"
 
 #define MT6685_SID			0x09
 
@@ -67,81 +63,16 @@
 /* HW year 0 == 1968 (see downstream rtc-mt6685.c) */
 #define RTC_MIN_YEAR_OFFSET		68
 
-static void __iomem *pmif_base;
-static DEFINE_SPINLOCK(pmif_lock);
 static DEFINE_MUTEX(rtc_lock);
 
 static int pmif_rd8(u16 addr, u8 *val)
 {
-	unsigned long flags;
-	u32 sta;
-	int i;
-
-	if (!pmif_base)
-		return -ENOMEM;
-
-	spin_lock_irqsave(&pmif_lock, flags);
-	for (i = 0; i < 1000; i++) {
-		sta = readl(pmif_base + PMIF_SWINF2_STA);
-		if (PMIF_GET_SWINF(sta) == PMIF_SWINF_IDLE)
-			break;
-		udelay(10);
-	}
-	if (i >= 1000) {
-		if (PMIF_GET_SWINF(sta) == PMIF_SWINF_WFVLDCLR)
-			writel(1, pmif_base + PMIF_SWINF2_VLD_CLR);
-		spin_unlock_irqrestore(&pmif_lock, flags);
-		return -ETIMEDOUT;
-	}
-
-	writel((PMIF_CMD_EXT_REG_LONG << 30) | ((u32)MT6685_SID << 24) | addr,
-	       pmif_base + PMIF_SWINF2_ACC);
-
-	for (i = 0; i < 1000; i++) {
-		sta = readl(pmif_base + PMIF_SWINF2_STA);
-		if (PMIF_GET_SWINF(sta) == PMIF_SWINF_WFVLDCLR)
-			break;
-		udelay(10);
-	}
-	if (i >= 1000) {
-		spin_unlock_irqrestore(&pmif_lock, flags);
-		return -ETIMEDOUT;
-	}
-
-	*val = readl(pmif_base + PMIF_SWINF2_RDATA) & 0xff;
-	writel(1, pmif_base + PMIF_SWINF2_VLD_CLR);
-	spin_unlock_irqrestore(&pmif_lock, flags);
-	return 0;
+	return beryl_pmif_read8(MT6685_SID, addr, val);
 }
 
 static int pmif_wr8(u16 addr, u8 val)
 {
-	unsigned long flags;
-	u32 sta;
-	int i;
-
-	if (!pmif_base)
-		return -ENOMEM;
-
-	spin_lock_irqsave(&pmif_lock, flags);
-	for (i = 0; i < 1000; i++) {
-		sta = readl(pmif_base + PMIF_SWINF2_STA);
-		if (PMIF_GET_SWINF(sta) == PMIF_SWINF_IDLE)
-			break;
-		udelay(10);
-	}
-	if (i >= 1000) {
-		if (PMIF_GET_SWINF(sta) == PMIF_SWINF_WFVLDCLR)
-			writel(1, pmif_base + PMIF_SWINF2_VLD_CLR);
-		spin_unlock_irqrestore(&pmif_lock, flags);
-		return -ETIMEDOUT;
-	}
-
-	writel(val, pmif_base + PMIF_SWINF2_WDATA);
-	writel((PMIF_CMD_EXT_REG_LONG << 30) | BIT(29) |
-	       ((u32)MT6685_SID << 24) | addr, pmif_base + PMIF_SWINF2_ACC);
-	spin_unlock_irqrestore(&pmif_lock, flags);
-	return 0;
+	return beryl_pmif_write8(MT6685_SID, addr, val);
 }
 
 static int pmif_rd16(u16 addr, u16 *val)
@@ -297,10 +228,6 @@ static int mt6685_rtc_probe(struct platform_device *pdev)
 	struct rtc_time tm = { 0 };
 	int ret;
 
-	pmif_base = ioremap(MT6855_PMIF_BASE, 0x1000);
-	if (!pmif_base)
-		return -ENOMEM;
-
 	ret = mt6685_rtc_read_time(&pdev->dev, &tm);
 	if (ret) {
 		dev_err(&pdev->dev, "cannot read MT6685 RTC: %d\n", ret);
@@ -321,15 +248,8 @@ static int mt6685_rtc_probe(struct platform_device *pdev)
 	return devm_rtc_register_device(rtc);
 }
 
-static void mt6685_rtc_remove(struct platform_device *pdev)
-{
-	iounmap(pmif_base);
-	pmif_base = NULL;
-}
-
 static struct platform_driver mt6685_rtc_driver = {
 	.probe = mt6685_rtc_probe,
-	.remove = mt6685_rtc_remove,
 	.driver = {
 		.name = "mt6685-rtc",
 	},
@@ -363,3 +283,4 @@ module_exit(mt6685_rtc_exit);
 
 MODULE_DESCRIPTION("MT6685 RTC (MT6855 beryl, minimal SPMI driver)");
 MODULE_LICENSE("GPL");
+MODULE_SOFTDEP("pre: beryl_pmif");
