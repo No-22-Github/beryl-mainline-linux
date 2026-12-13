@@ -1,0 +1,56 @@
+/*
+ * MicroSD (TF) card slot on MT6855 "beryl" (Redmi Note 14 5G): MSDC1 at
+ * 0x11240000 (top base 0x11c00000), card detect on GPIO14 (active high).
+ *
+ * The stock DT uses the vendor compatible "mediatek,common-mmc-v2", whose
+ * hardware feature flags match mainline "mediatek,mt8183-mmc" (needs_top_base,
+ * 12-bit clk_div, async_fifo, data_tune, busy_check, stop_clk_fix, enhance_rx,
+ * support_64g, MSDC_PAD_TUNE0).
+ *
+ * Clocks: LK leaves pericfg_ao PERAO1 bits 5 & 6 (peraop_msdc1,
+ * peraop_msdc1_hclk) ungated and topckgen CLK_CFG_5 msdc30_1_sel enabled on
+ * msdcpll_d2 (MSDCPLL = 384 MHz -> 192 MHz).  Fixed-clock stubs expose that
+ * live rate to mainline mtk-sd until a full MT6855 CCF driver exists.
+ *
+ * Supplies: MT6369 VMCH (vmmc, 2.9–3.3 V) and VMC (vqmmc, 1.8–3.3 V) driven
+ * over AP PMIF by drivers/mt6369_sdcard.
+ */
+
+&{/} {
+	clk_msdc1_src: clk-msdc1-src {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <192000000>;
+		clock-output-names = "msdc30_1_fixed";
+	};
+
+	clk_msdc1_hclk: clk-msdc1-hclk {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <136500000>;
+		clock-output-names = "msdc1_hclk_fixed";
+	};
+
+	mt6369_vmch_reg: regulator-vmch {
+		compatible = "mediatek,mt6369-vmch";
+		regulator-name = "vmch";
+		regulator-min-microvolt = <2900000>;
+		regulator-max-microvolt = <3300000>;
+	};
+
+	mt6369_vmc_reg: regulator-vmc {
+		compatible = "mediatek,mt6369-vmc";
+		regulator-name = "vmc";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <3300000>;
+	};
+};
+
+&mmc1 {
+	compatible = "mediatek,mt8183-mmc";
+	clocks = <&clk_msdc1_src>, <&clk_msdc1_hclk>, <&clk_msdc1_src>;
+	clock-names = "source", "hclk", "source_cg";
+	vmmc-supply = <&mt6369_vmch_reg>;
+	vqmmc-supply = <&mt6369_vmc_reg>;
+	status = "okay";
+};
