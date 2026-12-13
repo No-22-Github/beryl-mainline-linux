@@ -58,6 +58,16 @@ done
     echo "run scripts/fetch_docker_cli.sh first" >&2
     exit 1
 }
+[ -x "$OUT/buffyboard/buffyboard" ] && [ -x "$OUT/buffyboard/beryl-osk-trigger" ] || {
+    echo "missing prebuilt/buffyboard binaries" >&2
+    echo "run scripts/build_buffyboard.sh first" >&2
+    exit 1
+}
+[ -x "$OUT/tools-arm64/beryl-sensors" ] || {
+    echo "missing prebuilt/tools-arm64/beryl-sensors" >&2
+    echo "run scripts/build_sensors_tool.sh first" >&2
+    exit 1
+}
 
 SSH_PUBKEY=""
 [ -f "$HOME/.ssh/id_ed25519.pub" ] && SSH_PUBKEY=$(cat "$HOME/.ssh/id_ed25519.pub")
@@ -88,6 +98,8 @@ docker run --rm --platform linux/arm64 \
     -v "$OUT/firmware":/firmware:ro \
     -v "$OUT/modules":/modules:ro \
     -v "$OUT/docker-cli":/docker-cli:ro \
+    -v "$OUT/buffyboard":/buffyboard:ro \
+    -v "$OUT/tools-arm64":/tools-arm64:ro \
     -v "$KDIR_VOL":/kern:ro \
     -e "SSH_PUBKEY=$SSH_PUBKEY" \
     -e "KSIZE=$KSIZE" \
@@ -111,12 +123,20 @@ else
 fi
 chmod 755 /tmp/rootfs/usr/local/sbin/beryl-resize \
     /tmp/rootfs/usr/local/sbin/beryl-screen /tmp/rootfs/usr/local/sbin/beryl-usb-gadget \
-    /tmp/rootfs/usr/local/sbin/beryl-display-reset
+    /tmp/rootfs/usr/local/sbin/beryl-display-reset /tmp/rootfs/usr/local/sbin/beryl-update-issue \
+    /tmp/rootfs/usr/local/sbin/beryl-osk
+chown root:root /tmp/rootfs/etc/NetworkManager/dispatcher.d/90-beryl-issue
+chmod 755 /tmp/rootfs/etc/NetworkManager/dispatcher.d/90-beryl-issue
 chmod 600 /tmp/rootfs/etc/NetworkManager/system-connections/*.nmconnection 2>/dev/null || true
 chmod 644 /tmp/rootfs/etc/udev/rules.d/99-beryl-usb0.rules
 
 # docker.io in trixie does not ship the CLI; install the static one.
 install -m755 /docker-cli/docker /tmp/rootfs/usr/bin/docker
+# Buffyboard TTY on-screen keyboard + volume/gesture trigger daemon.
+install -m755 /buffyboard/buffyboard /tmp/rootfs/usr/local/bin/buffyboard
+install -m755 /buffyboard/beryl-osk-trigger /tmp/rootfs/usr/local/sbin/beryl-osk-trigger
+# Real-time sensor HUD (bubble level + compass + IMU/ALS).
+install -m755 /tools-arm64/beryl-sensors /tmp/rootfs/usr/local/bin/beryl-sensors
 
 # Docker leaves /.dockerenv in the exported filesystem.  systemd would then
 # detect the phone as a "docker" container: it generates console-getty (which
@@ -146,7 +166,8 @@ echo "--- enable services (offline systemctl inside the rootfs)"
 SYSTEMD_OFFLINE=1 chroot /tmp/rootfs /bin/systemctl enable \
     NetworkManager.service ssh.service docker.service containerd.service \
     systemd-timesyncd.service beryl-usb-gadget.service beryl-hwclock.service \
-    beryl-resize.service beryl-udhcpd.service >/dev/null
+    beryl-resize.service beryl-udhcpd.service beryl-issue.service \
+    buffyboard.service beryl-osk-trigger.service >/dev/null
 SYSTEMD_OFFLINE=1 chroot /tmp/rootfs /bin/systemctl set-default multi-user.target >/dev/null
 # console-getty and getty@tty1 share the same VT; keep only the tty1 getty.
 SYSTEMD_OFFLINE=1 chroot /tmp/rootfs /bin/systemctl mask console-getty.service >/dev/null
