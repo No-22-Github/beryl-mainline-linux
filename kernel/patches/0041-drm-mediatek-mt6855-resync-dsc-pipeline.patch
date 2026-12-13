@@ -1,0 +1,479 @@
+diff --git a/drivers/gpu/drm/mediatek/mtk_crtc.c b/drivers/gpu/drm/mediatek/mtk_crtc.c
+index 01c9d71f3..bd0313c93 100644
+--- a/drivers/gpu/drm/mediatek/mtk_crtc.c
++++ b/drivers/gpu/drm/mediatek/mtk_crtc.c
+@@ -341,26 +341,78 @@ static void ddp_cmdq_cb(struct mbox_client *cl, void *mssg)
+ }
+ #endif
+ 
+-static const struct drm_dsc_config *
+-mtk_crtc_get_dsc(struct mtk_crtc *mtk_crtc)
++static bool mtk_crtc_is_dsi_comp(const struct mtk_ddp_comp *comp)
++{
++	return comp->id == DDP_COMPONENT_DSI0 || comp->id == DDP_COMPONENT_DSI1;
++}
++
++static struct device *mtk_crtc_get_dsi_dev(struct mtk_crtc *mtk_crtc)
+ {
+ 	unsigned int i;
+ 
+ 	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
+ 		struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[i];
+ 
+-		switch (comp->id) {
+-		case DDP_COMPONENT_DSI0:
+-		case DDP_COMPONENT_DSI1:
+-			return mtk_dsi_get_dsc(comp->dev);
+-		default:
+-			break;
+-		}
++		if (mtk_crtc_is_dsi_comp(comp))
++			return comp->dev;
+ 	}
+ 
+ 	return NULL;
+ }
+ 
++/*
++ * Pause upstream DDP engines (MUTEX, OVL, DSC) while DSI is switched to
++ * command mode so DSI_START pulses for DCS transfers never advance or desync
++ * the stateful DSC encoder.
++ */
++static void mtk_crtc_video_pipeline_pause(void *data)
++{
++	struct mtk_crtc *mtk_crtc = data;
++	int i;
++
++	mtk_mutex_disable(mtk_crtc->mutex);
++	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
++		struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[i];
++
++		if (!mtk_crtc_is_dsi_comp(comp))
++			mtk_ddp_comp_stop(comp);
++	}
++}
++
++/*
++ * Cleanly stop, reset and restart upstream DDP engines right before DSI enters
++ * video mode so OVL -> PQ -> DSC -> DSI begin in lockstep at frame 0, pixel 0.
++ */
++static void mtk_crtc_video_pipeline_resume(void *data)
++{
++	struct mtk_crtc *mtk_crtc = data;
++	int i;
++
++	mtk_mutex_disable(mtk_crtc->mutex);
++	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
++		struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[i];
++
++		if (!mtk_crtc_is_dsi_comp(comp))
++			mtk_ddp_comp_stop(comp);
++	}
++
++	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
++		struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[i];
++
++		if (!mtk_crtc_is_dsi_comp(comp))
++			mtk_ddp_comp_reset(comp);
++	}
++
++	for (i = mtk_crtc->ddp_comp_nr - 1; i >= 0; i--) {
++		struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[i];
++
++		if (!mtk_crtc_is_dsi_comp(comp))
++			mtk_ddp_comp_start(comp);
++	}
++
++	mtk_mutex_enable(mtk_crtc->mutex);
++}
++
+ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
+ {
+ 	struct drm_crtc *crtc = &mtk_crtc->base;
+@@ -368,6 +420,7 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
+ 	struct drm_encoder *encoder;
+ 	struct drm_connector_list_iter conn_iter;
+ 	struct drm_device *dev = mtk_crtc->base.dev;
++	struct device *dsi_dev;
+ 	const struct drm_dsc_config *dsc;
+ 	unsigned int width, height, vrefresh, bpc = MTK_MAX_BPC;
+ 	int ret;
+@@ -379,7 +432,8 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
+ 	width = crtc->state->adjusted_mode.hdisplay;
+ 	height = crtc->state->adjusted_mode.vdisplay;
+ 	vrefresh = drm_mode_vrefresh(&crtc->state->adjusted_mode);
+-	dsc = mtk_crtc_get_dsc(mtk_crtc);
++	dsi_dev = mtk_crtc_get_dsi_dev(mtk_crtc);
++	dsc = dsi_dev ? mtk_dsi_get_dsc(dsi_dev) : NULL;
+ 
+ 	drm_for_each_encoder(encoder, crtc->dev) {
+ 		if (encoder->crtc != crtc)
+@@ -414,6 +468,29 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
+ 		goto err_mutex_unprepare;
+ 	}
+ 
++	if (dsc) {
++		/*
++		 * Quiesce any bootloader-active video stream cleanly at EOF
++		 * *before* pausing MUTEX/OVL/DSC: start DSI first so
++		 * mtk_dsi_poweron() stops the live video stream and waits for
++		 * VM_DONE (letting OVL -> PQ0 -> DSC0 finish the current frame
++		 * and empty their internal line buffers), and only then pause
++		 * MUTEX/OVL/DSC for panel CMD-mode init.  Pausing OVL/DSC
++		 * before VM_DONE traps mid-frame pixels inside PQ0/DSC0 and
++		 * causes persistent DSC slice-phase corruption.
++		 */
++		for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
++			struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[i];
++
++			if (mtk_crtc_is_dsi_comp(comp)) {
++				mtk_ddp_comp_config(comp, width, height,
++						    vrefresh, bpc, NULL);
++				mtk_ddp_comp_start(comp);
++			}
++		}
++		mtk_crtc_video_pipeline_pause(mtk_crtc);
++	}
++
+ 	for (i = 0; i < mtk_crtc->ddp_comp_nr - 1; i++) {
+ 		if (!mtk_ddp_comp_connect(mtk_crtc->ddp_comp[i], mtk_crtc->mmsys_dev,
+ 					  mtk_crtc->ddp_comp[i + 1]->id))
+@@ -426,12 +503,19 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
+ 	}
+ 	if (!mtk_ddp_comp_add(mtk_crtc->ddp_comp[i], mtk_crtc->mutex))
+ 		mtk_mutex_add_comp(mtk_crtc->mutex, mtk_crtc->ddp_comp[i]->id);
+-	mtk_mutex_enable(mtk_crtc->mutex);
++	if (!dsc)
++		mtk_mutex_enable(mtk_crtc->mutex);
+ 
+ 	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
+ 		struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[i];
+ 
+-		if (i == 1)
++		if (dsc && mtk_crtc_is_dsi_comp(comp))
++			continue;
++
++		/* Head component must not inherit bootloader BGCLR cascade. */
++		if (i == 0)
++			mtk_ddp_comp_bgclr_in_off(comp);
++		else if (i == 1)
+ 			mtk_ddp_comp_bgclr_in_on(comp);
+ 
+ 		if (comp->id == DDP_COMPONENT_DSC0 ||
+@@ -439,7 +523,9 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
+ 			mtk_ddp_comp_set_dsc(comp, dsc);
+ 
+ 		mtk_ddp_comp_config(comp, width, height, vrefresh, bpc, NULL);
+-		mtk_ddp_comp_start(comp);
++		/* DSC path starts OVL/DSC/MUTEX in lockstep at video enable. */
++		if (!dsc)
++			mtk_ddp_comp_start(comp);
+ 	}
+ 
+ 	/* Initially configure all planes */
+@@ -459,6 +545,12 @@ static int mtk_crtc_ddp_hw_init(struct mtk_crtc *mtk_crtc)
+ 						  plane_state, NULL);
+ 	}
+ 
++	if (dsc && dsi_dev)
++		mtk_dsi_set_video_sync_cb(dsi_dev,
++					  mtk_crtc_video_pipeline_pause,
++					  mtk_crtc_video_pipeline_resume,
++					  mtk_crtc);
++
+ 	return 0;
+ 
+ err_mutex_unprepare:
+@@ -472,9 +564,13 @@ static void mtk_crtc_ddp_hw_fini(struct mtk_crtc *mtk_crtc)
+ {
+ 	struct drm_device *drm = mtk_crtc->base.dev;
+ 	struct drm_crtc *crtc = &mtk_crtc->base;
++	struct device *dsi_dev = mtk_crtc_get_dsi_dev(mtk_crtc);
+ 	unsigned long flags;
+ 	int i;
+ 
++	if (dsi_dev)
++		mtk_dsi_set_video_sync_cb(dsi_dev, NULL, NULL, NULL);
++
+ 	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
+ 		mtk_ddp_comp_stop(mtk_crtc->ddp_comp[i]);
+ 		if (i == 1)
+diff --git a/drivers/gpu/drm/mediatek/mtk_ddp_comp.c b/drivers/gpu/drm/mediatek/mtk_ddp_comp.c
+index 782a7b1de..19cc3b550 100644
+--- a/drivers/gpu/drm/mediatek/mtk_ddp_comp.c
++++ b/drivers/gpu/drm/mediatek/mtk_ddp_comp.c
+@@ -401,6 +401,7 @@ static const struct mtk_ddp_comp_funcs ddp_ovl = {
+ 	.config = mtk_ovl_config,
+ 	.start = mtk_ovl_start,
+ 	.stop = mtk_ovl_stop,
++	.reset = mtk_ovl_reset,
+ 	.register_vblank_cb = mtk_ovl_register_vblank_cb,
+ 	.unregister_vblank_cb = mtk_ovl_unregister_vblank_cb,
+ 	.enable_vblank = mtk_ovl_enable_vblank,
+diff --git a/drivers/gpu/drm/mediatek/mtk_ddp_comp.h b/drivers/gpu/drm/mediatek/mtk_ddp_comp.h
+index 913bd5652..a008b431c 100644
+--- a/drivers/gpu/drm/mediatek/mtk_ddp_comp.h
++++ b/drivers/gpu/drm/mediatek/mtk_ddp_comp.h
+@@ -58,6 +58,7 @@ struct mtk_ddp_comp_funcs {
+ 		       unsigned int bpc, struct cmdq_pkt *cmdq_pkt);
+ 	void (*start)(struct device *dev);
+ 	void (*stop)(struct device *dev);
++	void (*reset)(struct device *dev);
+ 	void (*register_vblank_cb)(struct device *dev,
+ 				   void (*vblank_cb)(void *),
+ 				   void *vblank_cb_data);
+@@ -166,6 +167,12 @@ static inline void mtk_ddp_comp_stop(struct mtk_ddp_comp *comp)
+ 		comp->funcs->stop(comp->dev);
+ }
+ 
++static inline void mtk_ddp_comp_reset(struct mtk_ddp_comp *comp)
++{
++	if (comp->funcs && comp->funcs->reset)
++		comp->funcs->reset(comp->dev);
++}
++
+ static inline void mtk_ddp_comp_register_vblank_cb(struct mtk_ddp_comp *comp,
+ 						   void (*vblank_cb)(void *),
+ 						   void *vblank_cb_data)
+diff --git a/drivers/gpu/drm/mediatek/mtk_disp_drv.h b/drivers/gpu/drm/mediatek/mtk_disp_drv.h
+index 679d413bf..8ad947605 100644
+--- a/drivers/gpu/drm/mediatek/mtk_disp_drv.h
++++ b/drivers/gpu/drm/mediatek/mtk_disp_drv.h
+@@ -94,6 +94,7 @@ void mtk_ovl_layer_on(struct device *dev, unsigned int idx,
+ 		      struct cmdq_pkt *cmdq_pkt);
+ void mtk_ovl_layer_off(struct device *dev, unsigned int idx,
+ 		       struct cmdq_pkt *cmdq_pkt);
++void mtk_ovl_reset(struct device *dev);
+ void mtk_ovl_start(struct device *dev);
+ void mtk_ovl_stop(struct device *dev);
+ unsigned int mtk_ovl_supported_rotations(struct device *dev);
+diff --git a/drivers/gpu/drm/mediatek/mtk_disp_ovl.c b/drivers/gpu/drm/mediatek/mtk_disp_ovl.c
+index 4aee92aeb..426f308db 100644
+--- a/drivers/gpu/drm/mediatek/mtk_disp_ovl.c
++++ b/drivers/gpu/drm/mediatek/mtk_disp_ovl.c
+@@ -285,6 +285,14 @@ void mtk_ovl_stop(struct device *dev)
+ 	}
+ }
+ 
++void mtk_ovl_reset(struct device *dev)
++{
++	struct mtk_disp_ovl *ovl = dev_get_drvdata(dev);
++
++	writel(0x1, ovl->regs + DISP_REG_OVL_RST);
++	writel(0x0, ovl->regs + DISP_REG_OVL_RST);
++}
++
+ static void mtk_ovl_set_afbc(struct mtk_disp_ovl *ovl, struct cmdq_pkt *cmdq_pkt,
+ 			     int idx, bool enabled)
+ {
+diff --git a/drivers/gpu/drm/mediatek/mtk_drm_drv.h b/drivers/gpu/drm/mediatek/mtk_drm_drv.h
+index fcafbcd76..ffd13cbcf 100644
+--- a/drivers/gpu/drm/mediatek/mtk_drm_drv.h
++++ b/drivers/gpu/drm/mediatek/mtk_drm_drv.h
+@@ -84,5 +84,9 @@ extern struct platform_driver mtk_padding_driver;
+ 
+ struct drm_dsc_config;
+ const struct drm_dsc_config *mtk_dsi_get_dsc(struct device *dev);
++void mtk_dsi_set_video_sync_cb(struct device *dev,
++			       void (*pause_cb)(void *data),
++			       void (*resume_cb)(void *data),
++			       void *data);
+ 
+ #endif /* MTK_DRM_DRV_H */
+diff --git a/drivers/gpu/drm/mediatek/mtk_dsi.c b/drivers/gpu/drm/mediatek/mtk_dsi.c
+index 3495b6ee6..814107b42 100644
+--- a/drivers/gpu/drm/mediatek/mtk_dsi.c
++++ b/drivers/gpu/drm/mediatek/mtk_dsi.c
+@@ -13,7 +13,9 @@
+ #include <linux/of_platform.h>
+ #include <linux/phy/phy.h>
+ #include <linux/platform_device.h>
++#include <linux/preempt.h>
+ #include <linux/reset.h>
++#include <linux/spinlock.h>
+ #include <linux/units.h>
+ 
+ #include <video/mipi_display.h>
+@@ -243,6 +245,10 @@ struct mtk_dsi {
+ 	bool lanes_ready;
+ 	bool lk_handover;
+ 	const struct drm_dsc_config *dsc;
++	spinlock_t video_sync_lock;
++	void (*video_pause_cb)(void *data);
++	void (*video_resume_cb)(void *data);
++	void *video_sync_data;
+ 	u32 irq_data;
+ 	wait_queue_head_t irq_wait_queue;
+ 	const struct mtk_dsi_driver_data *driver_data;
+@@ -274,6 +280,58 @@ const struct drm_dsc_config *mtk_dsi_get_dsc(struct device *dev)
+ 	return dsi ? dsi->dsc : NULL;
+ }
+ 
++void mtk_dsi_set_video_sync_cb(struct device *dev,
++			       void (*pause_cb)(void *data),
++			       void (*resume_cb)(void *data),
++			       void *data)
++{
++	struct mtk_dsi *dsi;
++	unsigned long flags;
++
++	if (!dev || dev->driver != &mtk_dsi_driver.driver)
++		return;
++
++	dsi = dev_get_drvdata(dev);
++	if (!dsi)
++		return;
++
++	spin_lock_irqsave(&dsi->video_sync_lock, flags);
++	dsi->video_pause_cb = pause_cb;
++	dsi->video_resume_cb = resume_cb;
++	dsi->video_sync_data = data;
++	spin_unlock_irqrestore(&dsi->video_sync_lock, flags);
++}
++
++static void mtk_dsi_video_pipeline_pause(struct mtk_dsi *dsi)
++{
++	void (*cb)(void *data);
++	void *data;
++	unsigned long flags;
++
++	spin_lock_irqsave(&dsi->video_sync_lock, flags);
++	cb = dsi->video_pause_cb;
++	data = dsi->video_sync_data;
++	spin_unlock_irqrestore(&dsi->video_sync_lock, flags);
++
++	if (cb)
++		cb(data);
++}
++
++static void mtk_dsi_video_pipeline_resume(struct mtk_dsi *dsi)
++{
++	void (*cb)(void *data);
++	void *data;
++	unsigned long flags;
++
++	spin_lock_irqsave(&dsi->video_sync_lock, flags);
++	cb = dsi->video_resume_cb;
++	data = dsi->video_sync_data;
++	spin_unlock_irqrestore(&dsi->video_sync_lock, flags);
++
++	if (cb)
++		cb(data);
++}
++
+ static void mtk_dsi_mask(struct mtk_dsi *dsi, u32 offset, u32 mask, u32 data)
+ {
+ 	u32 temp = readl(dsi->regs + offset);
+@@ -810,14 +868,44 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
+ 
+ 	/*
+ 	 * LK handover: the bootloader left the DSI engine streaming into the
+-	 * panel.  Take the engine over *before* the PHY PLL is re-programmed:
+-	 * stop it, reset it and select command mode, which is what the
+-	 * panel-init DCS writes need (video mode is set later by
+-	 * mtk_output_dsi_enable()).
++	 * panel.  Drain the in-flight frame cleanly to EOF (VM_DONE) *before*
++	 * resetting DSI or stopping upstream OVL/PQ/DSC engines: cutting DSI
++	 * mid-frame leaves stale partial-frame data trapped in PQ0/DSC0 and
++	 * causes persistent DSC slice-phase garbling on subsequent frames.
+ 	 */
+-	mtk_dsi_stop(dsi);
++	if ((readl(dsi->regs + DSI_MODE_CTRL) & MODE) &&
++	    (readl(dsi->regs + DSI_START) & BIT(0))) {
++		u32 sta;
++		int qret;
++
++		writel(0, dsi->regs + DSI_INTEN);
++		mtk_dsi_mask(dsi, DSI_INTSTA, VM_DONE_INT_FLAG, 0);
++		mtk_dsi_stop(dsi);
++		mtk_dsi_set_cmd_mode(dsi);
++		if (in_atomic())
++			qret = readl_poll_timeout_atomic(dsi->regs + DSI_INTSTA,
++							 sta,
++							 (sta & VM_DONE_INT_FLAG) ||
++							 !(sta & DSI_BUSY),
++							 100, 50000);
++		else
++			qret = readl_poll_timeout(dsi->regs + DSI_INTSTA, sta,
++						  (sta & VM_DONE_INT_FLAG) ||
++						  !(sta & DSI_BUSY),
++						  500, 50000);
++		if (qret)
++			dev_warn(dev,
++				 "timed out waiting for live video EOF (INTSTA=0x%08x)\n",
++				 sta);
++		else
++			dev_info(dev,
++				 "quiesced live video stream at EOF (INTSTA=0x%08x)\n",
++				 sta);
++	} else {
++		mtk_dsi_stop(dsi);
++		mtk_dsi_set_cmd_mode(dsi);
++	}
+ 	mtk_dsi_reset_engine(dsi);
+-	mtk_dsi_set_cmd_mode(dsi);
+ 
+ 	ret = clk_set_rate(dsi->hs_clk, dsi->data_rate);
+ 	if (ret < 0) {
+@@ -892,6 +980,19 @@ static void mtk_output_dsi_enable(struct mtk_dsi *dsi)
+ 	if (dsi->enabled)
+ 		return;
+ 
++	/*
++	 * Panel prepare() has just sent CMD-mode init commands (pulsing
++	 * DSI_START many times).  For a stateful DSC pipeline, reset the DSI
++	 * engine and bring OVL/DSC/MUTEX up from idle right before switching
++	 * to video mode so the compressed stream starts cleanly at frame 0.
++	 */
++	if (dsi->dsc) {
++		mtk_dsi_stop(dsi);
++		mtk_dsi_reset_engine(dsi);
++		mtk_dsi_set_interrupt_enable(dsi);
++		mtk_dsi_video_pipeline_resume(dsi);
++	}
++
+ 	mtk_dsi_set_mode(dsi);
+ 	if (dsi->mode_flags & MIPI_DSI_MODE_LPM)
+ 		mtk_dsi_clk_hs_mode(dsi, 1);
+@@ -1380,6 +1481,8 @@ static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
+ 		ret = mtk_dsi_switch_to_cmd_mode(dsi, VM_DONE_INT_FLAG, 500);
+ 		if (ret)
+ 			goto restore_dsi_mode;
++		if (dsi->dsc)
++			mtk_dsi_video_pipeline_pause(dsi);
+ 	}
+ 
+ 	if (MTK_DSI_HOST_IS_READ(msg->type))
+@@ -1426,6 +1529,12 @@ static ssize_t mtk_dsi_host_transfer(struct mipi_dsi_host *host,
+ 
+ restore_dsi_mode:
+ 	if (dsi_mode & MODE) {
++		if (dsi->dsc) {
++			mtk_dsi_stop(dsi);
++			mtk_dsi_reset_engine(dsi);
++			mtk_dsi_set_interrupt_enable(dsi);
++			mtk_dsi_video_pipeline_resume(dsi);
++		}
+ 		mtk_dsi_set_mode(dsi);
+ 		mtk_dsi_start(dsi);
+ 	}
+@@ -1491,6 +1600,7 @@ static int mtk_dsi_probe(struct platform_device *pdev)
+ 	dsi->host.ops = &mtk_dsi_ops;
+ 	dsi->host.dev = dev;
+ 
++	spin_lock_init(&dsi->video_sync_lock);
+ 	init_waitqueue_head(&dsi->irq_wait_queue);
+ 
+ 	platform_set_drvdata(pdev, dsi);
+diff --git a/drivers/soc/mediatek/mtk-mutex.c b/drivers/soc/mediatek/mtk-mutex.c
+index 70f1b4ebc..6bbcca93b 100644
+--- a/drivers/soc/mediatek/mtk-mutex.c
++++ b/drivers/soc/mediatek/mtk-mutex.c
+@@ -694,6 +694,7 @@ static const u8 mt6855_mutex_mod[DDP_COMPONENT_ID_MAX] = {
+ 	[DDP_COMPONENT_CCORR] = MT6855_MUTEX_MOD_DISP_CCORR0,
+ 	[DDP_COMPONENT_COLOR0] = MT6855_MUTEX_MOD_DISP_COLOR0,
+ 	[DDP_COMPONENT_DITHER0] = MT6855_MUTEX_MOD_DISP_DITHER0,
++	[DDP_COMPONENT_DSC0] = MT6855_MUTEX_MOD_DISP_DSC_WRAP0,
+ 	[DDP_COMPONENT_DSI0] = MT6855_MUTEX_MOD_DISP_DSI0,
+ 	[DDP_COMPONENT_GAMMA] = MT6855_MUTEX_MOD_DISP_GAMMA0,
+ 	[DDP_COMPONENT_OVL0] = MT6855_MUTEX_MOD_DISP_OVL0,
