@@ -36,10 +36,10 @@ die() { echo "build-kms: $*" >&2; exit 1; }
 say() { echo "build-kms: $*" >&2; }
 
 [[ -f "$DTBO_IMAGE" ]] || die "stock dtbo image not found: $DTBO_IMAGE (set DTBO_IMAGE)"
-[[ -f "$ROOT/kernel/dts/fragments-wip/kms/dts.fragment" ]] ||
-    die "missing kernel/dts/fragments-wip/kms/dts.fragment"
-[[ -f "$ROOT/kernel/dts/fragments-wip/panel-full-init.dts.fragment" ]] ||
-    die "missing kernel/dts/fragments-wip/panel-full-init.dts.fragment"
+[[ -f "$ROOT/kernel/dts/fragments-kms/dts.fragment" ]] ||
+    die "missing kernel/dts/fragments-kms/dts.fragment"
+[[ -f "$ROOT/kernel/dts/fragments-kms/panel-full-init.dts.fragment" ]] ||
+    die "missing kernel/dts/fragments-kms/panel-full-init.dts.fragment"
 
 rm -rf "$BASE_DIR"
 mkdir -p "$BASE_DIR"
@@ -47,7 +47,7 @@ mkdir -p "$BASE_DIR"
 say "=== source-merging mmsys/clock/OVL/RDMA/DSI stub fragment into the base ==="
 "$SCRIPT_DIR/merge-dts.sh" \
     --base "$ROOT/kernel/dts/stock_mt6855_beryl_simplefb.dts" \
-    --fragment "$ROOT/kernel/dts/fragments-wip/kms/dts.fragment" \
+    --fragment "$ROOT/kernel/dts/fragments-kms/dts.fragment" \
     --out-dir "$BASE_DIR" --name kms-base
 
 FRAG_ARGS=()
@@ -62,7 +62,7 @@ for d in "$ROOT"/kernel/dts/fragments/*/; do
     [[ -f "$d/dts.fragment" ]] || continue
     FRAG_ARGS+=(--fragment-dir "$d")
 done
-FRAG_ARGS+=(--fragment "$ROOT/kernel/dts/fragments-wip/panel-full-init.dts.fragment")
+FRAG_ARGS+=(--fragment "$ROOT/kernel/dts/fragments-kms/panel-full-init.dts.fragment")
 
 say "=== building KMS dtbo_a / vendor_boot_a -> $OUT_DIR ==="
 DTBO_IMAGE="$DTBO_IMAGE" "$SCRIPT_DIR/build-flashables.sh" \

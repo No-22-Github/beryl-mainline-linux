@@ -26,6 +26,7 @@ macOS 上 `dtc`/`fdtdump` 可用 Homebrew 的 `dtc` 包；Linux 上用发行版�
 | `kernel/dts/stock_mt6855_beryl_simplefb.dts` | ✅ | path B 的 base DTS（反编译的原厂 simplefb DTB） |
 | `kernel/dts/fragments/` | ✅ | 已验证工作片段（path A/B 通用） |
 | `kernel/dts/fragments-base/` | ✅ | 先 source-merge 进 vendor_boot base 的片段（背光 dsi0 时钟桩） |
+| `kernel/dts/fragments-kms/` | ✅ | KMS route 2 DSC 生产片段（只由 `build-kms.sh` 使用，不进默认构建） |
 | `kernel/dts/live_mt6855_beryl.dts` | ✅ | 设备 live DT 的参考副本（只读参考，不参与构建） |
 | `prebuilt/stock-dtbo_a.img` | ❌ gitignored | 原厂 `dtbo_a` 分区（MTK DT table，8 MiB），**必需** |
 | `prebuilt/vendor_boot-mainline.img` | ❌ gitignored | 原厂 `vendor_boot`，仅作恢复镜像 |
@@ -49,10 +50,10 @@ DTBO_IMAGE=$PWD/prebuilt/stock-dtbo_a.img \
   scripts/dtb/build-kms.sh
 ```
 
-`build-kms.sh` 先把 `kernel/dts/fragments-wip/kms/dts.fragment` source-merge 进
+`build-kms.sh` 先把 `kernel/dts/fragments-kms/dts.fragment` source-merge 进
 stock base（删除 `iommus`/`power-domains`/`mboxes`/GCE，补 mmsys/OVL0/DSC0/
 DSI0 的 fixed-clock 桩和 OF graph），再用普通工作片段（除 `backlight-panel`）
-加 `panel-full-init.dts.fragment` 构建：
+加 `kernel/dts/fragments-kms/panel-full-init.dts.fragment` 构建：
 
 - **path B**（vendor_boot）：KMS base + base-safe 工作片段（touch 仍走 dtbo）；
 - **path A**（dtbo_a）：stock entry + `panel-full-init`（compatible、`led-en`、
@@ -190,10 +191,11 @@ cat scripts/dtb/out/MANIFEST.txt
 shasum -a 256 scripts/dtb/out/*.img
 ```
 
-## WIP
+## WIP / 专用片段
 
-`kernel/dts/fragments-wip/` 里的 `kms/` 和 `panel-full-init` 由
-`build-kms.sh` 专用（source-merge / dtbo），**不要**再和
-`kernel/dts/fragments/` 一起传给普通 `--fragment-dir`。其余片段
-（`dsi-panel`、`touch-goodix`）是历史参考，见
+`kernel/dts/fragments-kms/` 是 **KMS route 2 DSC 的生产片段**（`dts.fragment`
+和 `panel-full-init.dts.fragment`），只由 `build-kms.sh` 专用（source-merge /
+dtbo），**不要**和 `kernel/dts/fragments/` 一起传给普通 `--fragment-dir`。
+
+`kernel/dts/fragments-wip/` 里的 `dsi-panel`、`touch-goodix` 是历史参考，见
 `kernel/patches/wip/README.md`。

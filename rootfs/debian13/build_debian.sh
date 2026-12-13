@@ -1,7 +1,8 @@
 #!/bin/bash
 # Build the Debian 13 (Trixie) ARM64 userdata image for beryl.
 #
-#   prebuilt/userdata-debian.img   ext4 image, label beryl-debian
+#   prebuilt/userdata-debian.img   ext4 image, label beryl-debian (FS=ext4)
+#   prebuilt/userdata-btrfs.img    BTRFS image, label beryl-debian (FS=btrfs)
 #
 # The image carries:
 #   - systemd as PID 1 (the initramfs execs /sbin/init directly)
@@ -15,7 +16,8 @@
 # Requires: Docker (arm64) and prebuilt/modules/*.ko built against the kernel.
 #
 # Usage: rootfs/debian13/build_debian.sh
-# Env:   SIZE=1500M     ext4 image size (grows online to the full partition)
+# Env:   FS=ext4|btrfs  image filesystem (default ext4)
+#        SIZE=...       initial image size; grows online to the full partition
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -23,7 +25,21 @@ REPO=$(cd "$HERE/../.." && pwd)
 OUT="$REPO/prebuilt"
 BASE="$OUT/rootfs-build"
 TAR="$BASE/debian-base.tar"
-KSIZE=${SIZE:-1500M}
+FS=${FS:-ext4}
+case "$FS" in
+ext4)
+    KSIZE=${SIZE:-1500M}
+    IMG_NAME=${IMG_NAME:-userdata-debian.img}
+    ;;
+btrfs)
+    KSIZE=${SIZE:-2G}
+    IMG_NAME=${IMG_NAME:-userdata-btrfs.img}
+    ;;
+*)
+    echo "FS must be ext4 or btrfs" >&2
+    exit 1
+    ;;
+esac
 IMAGE=mt6855-kbuild:bookworm
 KDIR_VOL=${KDIR_VOL:-mt6855-linux-src}
 
@@ -59,8 +75,9 @@ docker rm -f "$CID" >/dev/null 2>&1 || true
 trap - EXIT
 ls -lh "$TAR"
 
-echo "== installing overlay, firmware, modules and building ext4 image =="
-if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+echo "== installing overlay, firmware, modules and building $FS image =="
+if ! docker image inspect "$IMAGE" >/dev/null 2>&1 ||
+   ! docker run --rm "$IMAGE" sh -c 'command -v mkfs.btrfs' >/dev/null 2>&1; then
     docker build -t "$IMAGE" -f "$REPO/docker/Dockerfile.kbuild" "$REPO/docker"
 fi
 
@@ -74,6 +91,8 @@ docker run --rm --platform linux/arm64 \
     -v "$KDIR_VOL":/kern:ro \
     -e "SSH_PUBKEY=$SSH_PUBKEY" \
     -e "KSIZE=$KSIZE" \
+    -e "FS=$FS" \
+    -e "IMG_NAME=$IMG_NAME" \
     "$IMAGE" bash -c '
 set -euo pipefail
 rm -rf /tmp/rootfs
@@ -83,8 +102,16 @@ tar xf /work/debian-base.tar -C /tmp/rootfs
 echo "--- overlay /etc and /usr"
 cp -a /overlay-etc/. /tmp/rootfs/etc/
 cp -a /overlay-usr/. /tmp/rootfs/usr/
+if [ "$FS" = "btrfs" ]; then
+    sed -i "s|^LABEL=beryl-debian.*|LABEL=beryl-debian  /  btrfs  defaults,noatime,compress=zstd:1  0 1|" \
+        /tmp/rootfs/etc/fstab
+else
+    sed -i "s|^LABEL=beryl-debian.*|LABEL=beryl-debian  /  ext4  defaults,noatime  0 1|" \
+        /tmp/rootfs/etc/fstab
+fi
 chmod 755 /tmp/rootfs/usr/local/sbin/beryl-resize /tmp/rootfs/usr/local/sbin/beryl-console \
-    /tmp/rootfs/usr/local/sbin/beryl-screen /tmp/rootfs/usr/local/sbin/beryl-usb-gadget
+    /tmp/rootfs/usr/local/sbin/beryl-screen /tmp/rootfs/usr/local/sbin/beryl-usb-gadget \
+    /tmp/rootfs/usr/local/sbin/beryl-display-reset
 chmod 600 /tmp/rootfs/etc/NetworkManager/system-connections/*.nmconnection 2>/dev/null || true
 chmod 644 /tmp/rootfs/etc/udev/rules.d/99-beryl-usb0.rules
 
@@ -119,7 +146,8 @@ echo "--- enable services (offline systemctl inside the rootfs)"
 SYSTEMD_OFFLINE=1 chroot /tmp/rootfs /bin/systemctl enable \
     NetworkManager.service ssh.service docker.service containerd.service \
     systemd-timesyncd.service beryl-usb-gadget.service beryl-hwclock.service \
-    beryl-resize.service beryl-udhcpd.service beryl-console.service >/dev/null
+    beryl-resize.service beryl-udhcpd.service beryl-console.service \
+    console-setup.service >/dev/null
 SYSTEMD_OFFLINE=1 chroot /tmp/rootfs /bin/systemctl set-default multi-user.target >/dev/null
 # console-getty and getty@tty1 share the same VT; keep only the tty1 getty.
 SYSTEMD_OFFLINE=1 chroot /tmp/rootfs /bin/systemctl mask console-getty.service >/dev/null
@@ -141,17 +169,27 @@ if [ -n "$SSH_PUBKEY" ]; then
     chmod 600 /tmp/rootfs/root/.ssh/authorized_keys
 fi
 
-echo "--- ext4 image ($KSIZE)"
-rm -f /work/userdata-debian.img
-truncate -s "$KSIZE" /work/userdata-debian.img
-mke2fs -t ext4 -L beryl-debian -d /tmp/rootfs /work/userdata-debian.img >/dev/null
+echo "--- $FS image ($KSIZE, $IMG_NAME)"
+rm -f "/work/$IMG_NAME"
+truncate -s "$KSIZE" "/work/$IMG_NAME"
+case "$FS" in
+ext4)
+    mke2fs -t ext4 -L beryl-debian -d /tmp/rootfs "/work/$IMG_NAME" >/dev/null
+    dumpe2fs -h "/work/$IMG_NAME" 2>/dev/null |
+        grep -E "Block count|Free blocks|Filesystem label"
+    ;;
+btrfs)
+    mkfs.btrfs -L beryl-debian --rootdir /tmp/rootfs "/work/$IMG_NAME" >/dev/null
+    btrfs filesystem show "/work/$IMG_NAME" 2>/dev/null |
+        grep -E "Label|Total devices|size"
+    ;;
+esac
 sync
-ls -lh /work/userdata-debian.img
-dumpe2fs -h /work/userdata-debian.img 2>/dev/null | grep -E "Block count|Free blocks|Filesystem label"
+ls -lh "/work/$IMG_NAME"
 '
 
 # /work is the scratch dir; publish the image at the documented path.
-mv "$BASE/userdata-debian.img" "$OUT/userdata-debian.img"
+mv "$BASE/$IMG_NAME" "$OUT/$IMG_NAME"
 
-echo "== done: $OUT/userdata-debian.img"
-echo "   fastboot flash userdata prebuilt/userdata-debian.img"
+echo "== done: $OUT/$IMG_NAME"
+echo "   fastboot flash userdata prebuilt/$IMG_NAME"

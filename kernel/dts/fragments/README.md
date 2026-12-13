@@ -38,7 +38,16 @@
 `build-flashables.sh`。这样 dsi0 的 `engine`/`digital` 时钟在 base 里，而
 `backlight-panel`（覆盖 stock panel/dispsys 属性）留在 dtbo_a。
 
-KMS/DSI 的完整实验片段仍在 `kernel/dts/fragments-wip/kms/`，不要放进工作集。
+KMS route 2 DSC 的**生产片段**放在 `kernel/dts/fragments-kms/`，由
+`scripts/dtb/build-kms.sh` 单独构建，不进入 `build-flashables.sh` 的默认片段集：
+
+| 片段 | 目标 | 交付路径 | 说明 |
+| --- | --- | --- | --- |
+| `dts.fragment` | `&mmsys`、DSI0 编码器时钟 | path B（先 source-merge 进 base） | 删除 `iommus`/`power-domains`/`mboxes`/GCE，补 OVL0/DSC0/DSI0 的 fixed-clock 桩和 OF graph |
+| `panel-full-init.dts.fragment` | `panel1@0` | path A（dtbo） | 完整 panel reset/init + DSC；不带 `xiaomi,lk-handover`/`xiaomi,dsc` |
+
+`kernel/dts/fragments-wip/` 只保留已放弃的实验片段（`dsi-panel`、
+`touch-goodix`），见该目录的 README。
 
 `build-flashables.sh` 会自动把片段分类：
 
@@ -52,7 +61,10 @@ KMS/DSI 的完整实验片段仍在 `kernel/dts/fragments-wip/kms/`，不要放�
 - **vendor_boot**：`fragments-base/backlight`（时钟桩）+ `pinctrl` + `scpsys` + `thermal` + `cpufreq` + `keys` + `usb-otg`；
 - **dtbo_a**：`touch`（FocalTech + VTP）+ `backlight-panel`（DCS 背光/关屏）。
 
-`kms` 片段不在其中。不要直接把 `fragments-wip/` 的内容加到默认构建。
+上面是 `build-flashables.sh` 的默认组合。`fragments-kms/` 是 KMS route 2 DSC
+的**生产片段**，只由 `build-kms.sh` 使用（它会跳过 `backlight-panel`，两者
+互斥）；`fragments-wip/` 只有已放弃的实验片段，不要把它或 `fragments-kms/`
+的内容直接加到默认构建。
 
 ## 注意
 

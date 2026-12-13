@@ -1,0 +1,65 @@
+#!/bin/bash
+# Reinitialize the beryl display chain without rebooting.
+#
+# The DDIC/DSI can survive a warm reboot in an inconsistent state (garbled
+# panel, stale DSC/PPS).  Rebind the panel and the mediatek-drm master so the
+# non-handover panel prepare path runs again: VCI on, reset pulse, the full
+# 89-command init sequence (including DSC PPS), display on, brightness.
+#
+# The fbcon is detached first so it does not hold fb0 while the DRM device is
+# removed; it is rebound at the end and beryl-console repaints the framebuffer.
+#
+# Manual use only.  If the display does not come back, reboot (or cold power
+# cycle); this script never touches boot/preloader/lk partitions.
+set -euo pipefail
+
+DRM_DRV=/sys/bus/platform/drivers/mediatek-drm
+DSI_DRV=/sys/bus/mipi-dsi/drivers/panel-o17-38-0c-0a
+VTCON=/sys/class/vtconsole/vtcon1/bind
+
+[ -d "$DRM_DRV" ] || { echo "mediatek-drm driver not present" >&2; exit 1; }
+[ -d "$DSI_DRV" ] || { echo "panel driver not present" >&2; exit 1; }
+
+DRM=$(basename "$(readlink -f /sys/class/drm/card0/device 2>/dev/null)" 2>/dev/null || true)
+[ -n "$DRM" ] || DRM=mediatek-drm.2.auto
+PANEL=$(basename "$(readlink -f /sys/bus/mipi-dsi/devices/* 2>/dev/null | head -1)" 2>/dev/null || true)
+[ -n "$PANEL" ] || PANEL=14017000.dsi.0
+
+# 1. Detach fbcon; otherwise unregistering fb0 can fight the console.
+if [ -w "$VTCON" ]; then
+    echo 0 > "$VTCON" || true
+    sleep 0.2
+fi
+
+# 2. Remove the DRM master (also drops fb0 and the DSI component).
+if [ -e "$DRM_DRV/$DRM" ]; then
+    printf '%s' "$DRM" > "$DRM_DRV/unbind" || true
+    sleep 0.5
+fi
+
+# 3. Remove the panel driver, forcing a fresh probe and a full prepare later.
+if [ -e "$DSI_DRV/$PANEL" ]; then
+    printf '%s' "$PANEL" > "$DSI_DRV/unbind" || true
+    sleep 0.5
+fi
+
+# 4. Re-add the panel, then the DRM master.  The panel prepare path runs when
+#    DRM creates the fbdev console and enables the CRTC.
+if [ -e "$DSI_DRV/bind" ]; then
+    printf '%s' "$PANEL" > "$DSI_DRV/bind"
+    sleep 0.5
+fi
+if [ -e "$DRM_DRV/bind" ]; then
+    printf '%s' "$DRM" > "$DRM_DRV/bind"
+    sleep 1
+fi
+
+# 5. Reattach the console and repaint.
+if [ -w "$VTCON" ]; then
+    echo 1 > "$VTCON" || true
+fi
+if command -v beryl-console >/dev/null 2>&1; then
+    beryl-console || true
+fi
+
+echo "display chain reinitialized"

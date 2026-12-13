@@ -59,8 +59,23 @@ find_userdata() {
 USERDATA=$(find_userdata) || USERDATA=""
 log "userdata=${USERDATA:-not found}"
 
-if [ -n "$USERDATA" ] && [ -b "/dev/$USERDATA" ] &&
-   mount -t ext4 -o rw,noatime "/dev/$USERDATA" /newroot; then
+ROOTFS=""
+if [ -n "$USERDATA" ] && [ -b "/dev/$USERDATA" ]; then
+    # Try BTRFS first (current experimental image), then the ext4 fallback.
+    for fs in btrfs ext4; do
+        case "$fs" in
+            btrfs) opts="rw,noatime,compress=zstd:1" ;;
+            *)     opts="rw,noatime" ;;
+        esac
+        if mount -t "$fs" -o "$opts" "/dev/$USERDATA" /newroot; then
+            ROOTFS="$fs"
+            break
+        fi
+        umount /newroot 2>/dev/null || true
+    done
+fi
+
+if [ -n "$ROOTFS" ]; then
     mkdir -p /newroot/var/log
     cat /tmp/init.log >> /newroot/var/log/initramfs.log 2>/dev/null || true
     dmesg > /newroot/var/log/initramfs-dmesg.log 2>/dev/null || true
@@ -72,7 +87,7 @@ if [ -n "$USERDATA" ] && [ -b "/dev/$USERDATA" ] &&
     mount --move /sys /newroot/sys
     mount --move /run /newroot/run
 
-    log "switch_root /dev/$USERDATA -> /sbin/init"
+    log "mounted /dev/$USERDATA ($ROOTFS), switch_root -> /sbin/init"
     exec switch_root /newroot /sbin/init
 fi
 

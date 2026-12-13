@@ -29,6 +29,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         net-tools \
         dnsutils \
         e2fsprogs \
+        btrfs-progs \
+        f2fs-tools \
+        iio-sensor-proxy \
+        libiio-utils \
+        console-setup \
+        console-setup-linux \
+        kbd \
+        nfs-kernel-server \
+        nfs-common \
+        rpcbind \
+        cifs-utils \
+        open-iscsi \
+        targetcli-fb \
         kmod \
         procps \
         htop \
