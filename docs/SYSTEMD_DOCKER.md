@@ -122,7 +122,7 @@ iw dev wlan0 scan | grep SSID
 
 ```
 boot_a (Image) + init_boot_a (busybox initramfs) + vendor_boot_a (DTB)
-  → /init mounts userdata (ext4, found by GPT name), moves /dev /proc /sys /run
+  → /init mounts userdata (tries BTRFS then ext4, found by GPT name), moves /dev /proc /sys /run
   → exec switch_root /newroot /sbin/init
   → systemd: modules-load.d (wifi/battery/rtc) → beryl-usb-gadget → NetworkManager
 ```
@@ -140,12 +140,13 @@ marks gadget netdevs unmanaged is overridden by
 ## Hardware RTC (MT6685)
 
 `drivers/mt6685_rtc` is a minimal out-of-tree driver: MT6685 is SPMI SID 9 and
-mainline has no MT6855 SPMI controller, so the driver uses the same AP PMIF
-byte-transaction primitives as `wmt_drv` (proven on this board). It implements
+mainline has no MT6855 SPMI controller, so the driver uses the shared
+`beryl_pmif` AP PMIF SWINF2 arbiter (proven on this board). It implements
 `read_time`/`set_time` and registers `rtc0`; alarms/power-off alarms are not
 implemented.
 
-- `softdep mt6685_rtc pre: wmt_drv` — the PMIF side must be up first.
+- `softdep mt6685_rtc pre: beryl_pmif` — the shared SWINF2 arbiter must be up
+  first; `wmt_drv` is no longer a dependency.
 - Register protocol follows MediaTek's downstream `rtc-mt6685.c`
   (BBPU reload + WRTGR trigger; year 0 = 1968).
 - On module probe the kernel's RTC class sets the system clock from the RTC;
@@ -185,4 +186,6 @@ docker run --rm --network host alpine uname -a
 docker run --rm -p 8080:80 nginx   # exercises bridge + NAT
 ```
 
-Storage lives in `/var/lib/docker` on the 108 GB ext4 userdata.
+Storage lives in `/var/lib/docker` on the 108 GB BTRFS userdata (overlay2
+backing BTRFS works in testing, but is not Docker's officially recommended
+configuration).

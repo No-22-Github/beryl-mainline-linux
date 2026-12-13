@@ -1,4 +1,4 @@
-# beryl 功能状态（2026-12-11）
+# beryl 功能状态（2026-12-13）
 
 > 基线：mainline Linux `7.4.0-rc6` + Debian 13 (Trixie) ARM64。
 > 本文件记录**在真机上验证过**的能力；`docs/ROADMAP.md` 是后续计划，
@@ -10,10 +10,11 @@
 
 这台机器现在可以当一台**无 Android、纯主线内核的 Debian 小主机**使用：
 systemd、USB SSH、Wi-Fi STA、Docker、RTC/看门狗/zram/NTP、触摸、按键、
-cpufreq、温度传感器都工作；`mediatek-drm` KMS **route 2（DSC，60 Hz）**
+cpufreq、温度传感器、**SCP 传感器（加速度/陀螺仪/磁力计/指南针/环境光）**
+都工作；`mediatek-drm` KMS **route 2（DSC，60 Hz）**
 已经点亮，Orbital 跑在 `mediatekdrmfb` 上。
 
-**还不是一台完整的手机**：没有 GPU、蓝牙、音频、摄像头、传感器、GNSS、
+**还不是一台完整的手机**：没有 GPU、蓝牙、音频、摄像头、GNSS、
 红外和蜂窝；90/120 Hz 暂缓（无 GPU，纯 CPU 渲染收益很小）。背光/亮度
 通过 DCS `0x51/0x53`，关屏用 DCS `0x28/0x10`；LK handover + `simpledrm`
 仍是回退路径。
@@ -32,15 +33,17 @@ cpufreq、温度传感器都工作；`mediatek-drm` KMS **route 2（DSC，60 Hz�
 | USB CDC-ECM / SSH | ✅ | `usb0` = `172.16.42.1/24`，`ssh root@172.16.42.1` 稳定 |
 | Wi-Fi STA | ✅ | MT6631/CONNAC，`wlan0` 由 NetworkManager + wpa_supplicant(nl80211) 管理，2.4/5 GHz |
 | Wi-Fi AP | 🚧 | 只能在独立的 `ap0` netdev 上做 AP；`wlan0` 原地 AP 会失败。AP-only 可用（`AP-ENABLED`），**不支持 STA+AP 并发**（连上 STA 后驱动会 `STOP_AP`） |
-| Docker | ✅ | `docker.io` 26 + containerd/runc，overlay2，cgroup v2，nftables/iptables；108 GB ext4 userdata |
-| 硬件 RTC | ✅ | MT6685，`rtc0`，读/设时间；`beryl-hwclock.service` 关机保存；依赖 `softdep mt6685_rtc pre: wmt_drv` |
+| Docker | ✅ | `docker.io` 26 + containerd/runc，overlay2，cgroup v2，nftables/iptables；108 GB BTRFS userdata（2G 镜像首次启动在线扩到 108.9G），overlay2 backing btrfs 下 import/run/copy-up 已实测 |
+| 额外文件系统 | ✅ | BTRFS 已作为 userdata 根（`CONFIG_BTRFS_FS=y` + 双模 initramfs + btrfs resize）；F2FS 内建（`CONFIG_F2FS_FS=y`）并完成 loop mount/write/fsck 验证；BTRFS zstd、snapshot、在线 resize 已验证 |
+| 硬件 RTC | ✅ | MT6685，`rtc0`，读/设时间；`beryl-hwclock.service` 关机保存；依赖 `softdep mt6685_rtc pre: beryl_pmif` |
 | 看门狗 / zram / NTP | ✅ | systemd 持有 `/dev/watchdog0`，15 s；zram0 zstd；timesyncd |
 | 控制台显示 | ✅ | KMS route 2 DSC：`mediatek-drm` + `mediatekdrmfb`，1080×2400@60，DSC 8bpp（OVL0→DSC0→DSI0）；`simpledrm` 仍注册为 fb1 作为回退 |
 | KMS/DRM (OVL0→DSC0→DSI0) | ✅ | `card0-DSI-1` connected/enabled；OVL0 4 层、DSC0 encoder、DSI0 burst 模式；fixed-clock 桩、无 IOMMU/CMDQ；详见 §3.2 |
 | 硬件背光 / 亮度 | ✅ | DCS `0x51/0x53`；KMS 下由 panel 驱动直接发 DCS，handover 模式仍可用；`/sys/class/backlight/o17-38-0c-0a`（0..4095，最小 16）；`bl_power` 真关屏/唤醒 |
 | Orbital | ✅ | `linuxfb` + `QT_QUICK_BACKEND=software`，KMS `mediatekdrmfb`；触摸和软键盘可用；**触摸亮屏**（Settings → Wake on touch，`display/wakeOnTouch`）；横屏场景旋转（`beryl-screen orbital landscape`）；DPMS 不可用（fbdev 客户端没有 DRM master），screen off 走 backlight |
 | 软件关屏 | ✅ | `beryl-screen off/on/orbital`；有背光时用 `bl_power` / Orbital 的 screen off 做真 DCS 关屏；Orbital 息屏后触摸/电源键短按唤醒，长按电源键关机 |
-| 横屏 / 自动旋转 | 🚧 | 横屏布局已在真机验证（整场景旋转 90°，一屏完整，无滚动）；**自动旋转**依赖加速度计，当前被 SCP sensor hub 阻塞，见 §4 传感器 |
+| 传感器（加速度/陀螺/磁力/罗盘/光感） | ✅ | `beryl_scp_transport` + `beryl_sensorhub` 开机自动加载，attach LK 预载的 RV55 `scp.img`（SMC `0xc2000528/op3` + mbox3 direct IPI），枚举出 27 个传感器：ST `lsm6dsvq` 加速度/陀螺仪、QST `qmc6308` 磁力计（自动下发 `CONFIG_CMD` `boardid1=3` 软铁矩阵）+ 倾斜补偿指南针、SI `sip1328_als` 环境光；sysfs 读数、IIO triggered buffer、`iio-sensor-proxy`（Accel/ALS/Compass）均冷启动实测通过 |
+| 横屏 / 自动旋转 | 🚧 | 横屏布局已在真机验证（整场景旋转 90°，一屏完整，无滚动）；加速度计 IIO 与 `iio-sensor-proxy` 已就绪，Orbital 侧自动旋转与 `mount-matrix` 轴向校准待接 |
 
 ## 3. 部分可用 / 有前提
 
@@ -94,8 +97,9 @@ PPS 通过 mainline `drm_dsc_pps_payload_pack()` 生成，与 vendor 89 字节
 
 ### 3.3 RTC
 
-- 依赖 `wmt_drv` 先初始化 PMIF；`softdep` 是有意保留的。没有 SPMI
-  控制器驱动和 alarm 支持。
+- PMIF 由 LK 初始化，SWINF2 事务由共享 `beryl_pmif` 模块统一仲裁；
+  `softdep` 现在指向 `beryl_pmif`，不再依赖 `wmt_drv`。没有 SPMI 控制器
+  驱动和 alarm 支持。
 
 ## 4. 不可用 / 阻塞
 
@@ -103,10 +107,10 @@ PPS 通过 mainline `drm_dsc_pps_payload_pack()` 生成，与 vendor 89 字节
 | --- | --- | --- |
 | KMS/DRM 面板 | ✅ | Route 2 DSC 已工作：OVL0→DSC0→DSI0，60 Hz，DSC 1.1/8bpp/2 slices，`mediatekdrmfb`；整屏白/控制台/Orbital 已真机拍照验证。DPMS 未完成 |
 | 90/120 Hz | ⏸ 暂缓 | DSC 链路、encoder、PPS 已就绪；无 GPU（纯 CPU 渲染）收益很小；DDIC 需要 FFC 命令表（`0x60`/`0xF2`/`0xB2`/`0xB3`），且高刷 trim 状态必须冷断电才能清掉 |
-| GPU (PowerVR BXM-8-256) | ⛔ | BVNC `35.3.408.101`；上游 `drm/imagination` 需要未公开的 `powervr/rogue_35.3.408.101_v1.fw`；OTA 里的 `rgx.fw` 是闭源 DDK 25.1 格式，FWIF ABI 不兼容。公开 vendor DDK KM 移植是数周–数月工程，已暂停 |
+| GPU (PowerVR BXM-8-256) | ⛔ | BVNC `35.3.408.101`（Volcanic）；Mesa `MR !46720` 已合入 `bxm-8-256.h`，`drm-misc-next` 刚开始 multi-arch 准备，但上游 `drm/imagination` 尚无 Volcanic KM 与公开固件（已在 `imagination/linux-firmware` 提交请求 issue 跟踪）。OTA 里的 `rgx.fw` 是闭源 DDK 25.1 格式，FWIF ABI 不兼容 |
 | 蓝牙 | ❌ | `btif_drv` 已有，缺 HCI（`stpbt`/`hci_mtk`）+ BT 固件 |
 | 音频（扬声器/听筒/耳机/麦克风） | ❌ | 缺 ASoC machine/codec、MT6369 accdet |
-| 传感器（加速度/陀螺/磁力/光感/距离） | ❌ | 不在 AP i2c 上：位于 SCP sensor hub 的 `i2c@14024000`（SCP 固件内含 `lsm6dsvxx`/`bmi2xy` + `qmc6308`/`mmc5603` 驱动）；AP 侧只有厂商 `sensorhub.ko`（6.12 GKI），主线没有 MT6855 SCP remoteproc/sensorhub |
+| 传感器（加速度/陀螺/磁力/光感/罗盘） | ✅ | 已通过 `beryl_scp_transport` + `beryl_sensorhub` 接入标准 IIO 并冷启动验证；详见 §2 与 `docs/SENSOR_SCP_ASSESSMENT.md`（接近/计步与 `mount-matrix` 精调待补） |
 | GNSS | ❌ | 缺 CONNSYS GNSS 通道 + `drivers/gnss` 适配 |
 | 红外 | ❌ | SPI7 `ir,ir_spi`；缺 `spi-mt65xx` MT6855 支持、pinctrl、DT |
 | 摄像头 | ❌ | imgsys/isp + sensor/EEPROM/AF，工程量大 |
@@ -141,28 +145,35 @@ PPS 通过 mainline `drm_dsc_pps_payload_pack()` 生成，与 vendor 89 字节
 
 | 模块 | 构建脚本 | 作用 |
 | --- | --- | --- |
+| `beryl_pmif.ko` | `scripts/build_beryl_pmif.sh` | AP PMIF SWINF2 共享仲裁层（先构建） |
 | `mt6363_keys.ko` | `scripts/build_mt6363_keys.sh` | PMIC POWER / VOL-UP 轮询按键 |
 | `mt6369_vtp.ko` | `scripts/build_mt6369_vtp.sh` | MT6369 VTP 3.0 V regulator（触摸供电） |
 | Wi-Fi / WMT 系列 | `scripts/build_wifi_modules.sh` | MT6631 STA |
 | `mt6685_rtc.ko` | `scripts/build_rtc_module.sh` | 硬件 RTC |
+| `beryl_scp_transport.ko` | `scripts/build_scp_transport.sh` | SCP mbox3/IPI 与 SMC release 传输层（先于 sensorhub 构建） |
+| `beryl_sensorhub.ko` | `scripts/build_sensorhub.sh` | SCP sensorhub 协议与标准 IIO 前端（加速度/陀螺/磁力/罗盘/光感/计步） |
 
 电池/充电已内核化：`kernel/patches/0025` 把 MT6375 驱动放进
 `drivers/power/supply/mt6375_beryl.c`，`CONFIG_BATTERY_MT6375_BERYL=y`，
-启动早期就能看到 `/sys/class/power_supply/battery`。硬件/寄存器说明见
-`docs/MT6375_BATTERY.md`。
+启动早期就能看到 `/sys/class/power_supply/battery`。`0040` 增加
+`CONFIG_MT6375_PMU=y` 共享 0x34 互斥层，串行化电池与 TCPC 的读改写、
+OTG 解锁窗口和 ADC 采样。硬件/寄存器说明见 `docs/MT6375_BATTERY.md`。
 
 `mt6363_keys` 和 `mt6369_vtp` 的 `modules-load.d`/`modprobe.d` 已放进
-`rootfs/debian13`；`mt6369_vtp` 通过 `MODULE_SOFTDEP("pre: wmt_drv")`
-等待 PMIF 就绪，触摸驱动会对 `vtouch-supply` 做 deferred probe，因此
-**不再需要 `beryl-touch-init.service` 或运行时 rebind**。
+`rootfs/debian13`；两者通过 `MODULE_SOFTDEP("pre: beryl_pmif")` 等待共享
+PMIF 仲裁层就绪，`wmt_drv` 已不再是依赖。触摸驱动会对 `vtouch-supply`
+做 deferred probe，因此**不再需要 `beryl-touch-init.service` 或运行时
+rebind**。
 
 ### 5.3 运行时 DTB
 
 `kernel/dts/fragments/` 是已验证的功能片段（pinctrl、cpufreq、keys、
 thermal、scpsys、usb-otg、touch，以及回退用的 `backlight-panel`）。
-`kernel/dts/fragments-wip/` 这个目录名是历史遗留，但其中的
-`kms/dts.fragment` + `panel-full-init.dts.fragment` 正是**当前 KMS route 2
-DSC** 使用的片段，由 `scripts/dtb/build-kms.sh` 消费。
+`kernel/dts/fragments-kms/` 是 **KMS route 2 DSC** 的专用生产片段
+（`dts.fragment` + `panel-full-init.dts.fragment`），由
+`scripts/dtb/build-kms.sh` 消费，不进入 `build-flashables.sh` 的默认片段集。
+`kernel/dts/fragments-wip/` 只保留已放弃的实验片段（`dsi-panel`、
+`touch-goodix`）。
 
 `scripts/dtb/build-flashables.sh` 以仓库里的
 `kernel/dts/stock_mt6855_beryl_simplefb.dts` 为 base，并把片段分别合入：
@@ -201,10 +212,13 @@ prebuilt/vendor_boot-mainline.img # 原厂 vendor_boot（recovery 用）
 scripts/prepare_kernel_tree.sh   # 一次性：base + 0001–0039 + DTS
 scripts/build_kernel.sh          # Image -> prebuilt/boot-mainline.img
 scripts/build_initramfs.sh       # -> prebuilt/init_boot-linux.img
+scripts/build_beryl_pmif.sh
 scripts/build_wifi_modules.sh
 scripts/build_rtc_module.sh
 scripts/build_mt6363_keys.sh
 scripts/build_mt6369_vtp.sh
+scripts/build_scp_transport.sh
+scripts/build_sensorhub.sh
 DTBO_IMAGE=$PWD/prebuilt/stock-dtbo_a.img scripts/dtb/build-kms.sh
                                  # KMS DSC DTB -> scripts/dtb/out/kms/
 rootfs/debian13/build_debian.sh  # -> prebuilt/userdata-debian.img

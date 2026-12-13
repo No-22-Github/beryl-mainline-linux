@@ -15,8 +15,73 @@
   （PS_WC=1080、PS_SEL=5），`SIZE_CON=0x09600168`（2400×360）
 - 已用摄像头确认：控制台日志、Orbital Dashboard 整屏正常；Wi-Fi/USB/
   电池/看门狗正常，`systemctl --failed` 为空
-- 当前刷入的是最新代码（0001–0039）构建的 `boot_a` + build-kms 的
-  `vendor_boot_a`/`dtbo_a`
+- 当前刷入：`boot_a` = 内核 `#102`（0001–0040 + BTRFS/F2FS + IIO buffer/trigger），`init_boot_a`
+  = 双模 initramfs（先 btrfs 后 ext4），`userdata` = BTRFS（label
+  `beryl-debian`，首次启动已从 2G 在线扩到 108.9G）；`vendor_boot_a`/`dtbo_a`
+  仍是 build-kms 输出
+- Docker 在 BTRFS 上仍用 `overlay2`，`docker info` 显示
+  `Backing Filesystem: btrfs`，容器 import/run/copy-up 已实测可用
+
+### 1.1 2026-12-13 PMIF / MT6375 重构验证（已完成）
+
+- 新内核 `#100 Sat Dec 12 16:54:12 UTC 2026`，补丁系列 `0001–0040`。
+- `beryl_pmif.ko` 统一 AP PMIF SWINF2，加载顺序为
+  `beryl_pmif → keys/vtp/rtc/wmt`；`/etc/modprobe.d` 已改为
+  `pre: beryl_pmif`，不再依赖 `wmt_drv`。
+- 真机结果：`systemctl is-system-running=running`、无 failed unit；
+  按键 `input1/event1`、触摸 `input2/event2`、RTC `rtc0`、Wi-Fi `wlan0`
+  5 GHz connected、USB SSH 正常；电池 100%/Charging，
+  `charge_enable` 写 0/1 后回读正确。
+- PMIF 竞争测试：100 次 RTC 读取与 25 ms 按键轮询并发，
+  `busy_count=0`、`error_count=0`，dmesg 无 SWINF2 失败。
+- `0040` 增加 `CONFIG_MT6375_PMU=y` 共享 0x34 互斥层；OTG host 模式尚未
+  实测（需要外部供电和手动 role switch）。
+- 内核 `#101` 另启用 BTRFS/F2FS（`CONFIG_BTRFS_FS=y`、`CONFIG_F2FS_FS=y`）；
+  两个 loop 镜像的 mount/write/umount、BTRFS zstd 压缩、subvolume snapshot、
+  在线 resize、`btrfs check` 与 `fsck.f2fs` 均通过。当时 userdata 仍是
+  ext4；随后已在 §1.2 完成 BTRFS 迁移。
+- 模块与配置是 SSH 直接部署到现有 userdata 的，没有重刷/擦除 userdata。
+
+### 1.2 2026-12-13 userdata BTRFS 迁移（已完成）
+
+- 内核 `#101` 启用 BTRFS/F2FS；`init_boot_a` 改为先试 btrfs、再试 ext4。
+- `FS=btrfs rootfs/debian13/build_debian.sh` 生成
+  `prebuilt/userdata-btrfs.img`（2G，label `beryl-debian`，
+  `mkfs.btrfs --rootdir`）；首次启动 `beryl-resize` 执行
+  `btrfs filesystem resize max /`，已扩到 108.9G。
+- 真机验证：systemd running/无 failed、USB SSH、模块顺序、按键/触摸/RTC/
+  电池、Wi-Fi 5 GHz、Docker overlay2 on btrfs（import/run/copy-up）均正常。
+- **fastboot 坑**：platform-tools 37 的 `fastboot flash userdata` 会报
+  `Failed reading from userdata`（AVB footer 逻辑尝试读分区，LK 不支持）；
+  使用 platform-tools 34.0.5（已放在 `prebuilt/tools/fastboot`）可正常
+  sparse 写入。`init_boot_a`/`boot_a` 用 37 也能写。
+- ext4 回退镜像 `prebuilt/userdata-debian.img` 仍在；需要回退时用同一个
+  fastboot 34 刷回，initramfs 会自动落回 ext4。
+
+### 1.3 2026-12-13 SCP sensorhub 与磁力计打通（已完成）
+
+- 内核 `#102` 打开 `CONFIG_IIO_BUFFER`/`TRIGGER`/`TRIGGERED_BUFFER`/`KFIFO_BUF`；
+  移植 `beryl_scp_transport.ko` + `beryl_sensorhub.ko`（`drivers/scp_sensor/`），
+  构建到 `prebuilt/modules/`，通过 `beryl-sensors.conf` 开机自动加载
+  （`softdep beryl_sensorhub pre: beryl_scp_transport`）。
+- 解决的两个关键根因：
+  1. **IPI 发送帧格式**：mbox3 为 direct 模式（不带 16 字节 `mtk_ipi_msg_hd`），
+     先前 `mtk_tinysys_ipi.c` 误调 `mtk_mbox_write_hd()` 导致 SCP 报
+     `sensor_comm ctrl/notify sequence error 29/31`；已改为按 `minfo->opt`
+     调用 `mtk_mbox_write()` + `mb()` + `mtk_mbox_trigger_irq()`，并在
+     `sensor_comm.c` 加序列号互斥锁。
+  2. **磁力计 `qmc6308` 输出全零**：小米 SCP 固件在未收到
+     `SENS_COMM_CTRL_CONFIG_CMD`（40 字节 payload 第 10 个 word `cfg[9] = boardid1`，
+     `3` = 非 NFC beryl、`4` = NFC SKU）前，`SRAM[0x75c88] == 0`，会跳过软铁矩阵并送全零进
+     `QST_ical`；`sensorhub_main.c` 枚举完成后自动下发 `boardid=3`（可由 `mag_board_id` 覆盖）。
+  3. **启动竞态**：`sensorhub_iio_ensure_active()` 等待 `list_ready` completion（最多 2 s），
+     修复 `iio-sensor-proxy` 在 sensor list 返回前就开 `buffer/enable` 报 `-ENODEV` 的问题。
+- **冷启动真机验证**：`systemctl is-system-running=running`、无 failed unit；
+  SCP 枚举出全部 27 个传感器（`lsm6dsvq_acc`/`lsm6dsvq_gyro`/`qmc6308`/`sip1328_als` 等）；
+  `iio-sensor-proxy` 无报错识别 `HasAccelerometer`/`HasAmbientLight`/`HasCompass` = `true`；
+  sysfs 与 triggered buffer 读数正常（`als=37063`、`acc=(-14,-425,9617)`、
+  `gyro=(0,-10995,1221)`、`mag=(-31791,-98557,320895)`、`rot=15929`）。
+- 诊断模块 `scp_probe.ko`/`scp_release.ko` 仍保留在 `prebuilt/scp-probe/`，不进 rootfs。
 
 ## 2. 显示代码当前结构（数据流）
 
@@ -72,10 +137,10 @@ DSC support`（`0026`–`0039` 与相关 DTS/脚本），另加 `6bdcb5b build:`
 
 DTS：
 
-- `kernel/dts/fragments-wip/kms/dts.fragment`：mmsys 删属性 + fixed-clock +
+- `kernel/dts/fragments-kms/dts.fragment`：mmsys 删属性 + fixed-clock +
   OVL0→DSC0→DSI0 图（RDMA 禁用、`disp_dsc_wrap0` 时钟 435 MHz、无
   `xiaomi,dsc`）
-- `kernel/dts/fragments-wip/panel-full-init.dts.fragment`：panel
+- `kernel/dts/fragments-kms/panel-full-init.dts.fragment`：panel
   `xiaomi,o17-38-0c-0a`、`led-en-gpios`，无 `xiaomi,lk-handover`/
   `xiaomi,dsc`/`xiaomi,mode-hz`（60 Hz）
 

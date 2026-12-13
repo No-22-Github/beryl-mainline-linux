@@ -17,7 +17,7 @@
 | 电源域 / 温度 | ✅ | scpsys 注册 DISP/MM_INFRA/MFG1/MFG2；LVTS 22 个 thermal zone |
 | 触摸 / 按键 | ✅ | FocalTech FT3519T（I2C0）；VOL-DOWN + PMIC VOL-UP/POWER |
 | 显示（KMS） | ✅ | `mediatek-drm` OVL0→DSC0→DSI0，`mediatekdrmfb`，1080×2400@60；`simpledrm` 回退；DCS 背光可用 |
-| UFS / 存储 | ✅ | 108 GB ext4，在线扩容 |
+| UFS / 存储 | ✅ | 108 GB BTRFS，2G 初始镜像首次启动在线扩到 108.9G |
 | USB CDC-ECM | ✅ | systemd 单元创建 gadget，NM 管理 `usb0` |
 | Wi-Fi STA | ✅ | MT6631，NetworkManager + wpa_supplicant(nl80211)，2.4/5 GHz |
 | 电池 / 充电 | ✅ | MT6375，状态/容量/电压/电流/温度 |
@@ -80,8 +80,8 @@ UFS/DRAM/PMIC/CONNSYS 的 gate 关错会死机；WiFi 初始化会直接写 SPMI
 | CPU DVFS / OPP | ✅ | `mediatek-cpufreq-hw` + LK LUT；两簇工作，按板级上限裁剪 | — | — |
 | CPU idle / suspend | ❌ | PSCI idle + PMIC + 时钟/pinctrl | 高 | P2 |
 | 温度传感器（LVTS/auxadc） | ✅ | LVTS 22 zones；`cpu_big1`/`cpu_little1`/`gpu1` 等可读 | — | — |
-| SCP / ADSP | ❌ | remoteproc + 固件 | 高 | P2 |
-| GPU（PowerVR BXM-8-256） | ❌ | **阻塞：** 需要未发布的 `rogue_35.3.408.101_v1.fw`；vendor DDK 25.1 FWIF ABI 不兼容；备选是移植公开 DDK KM（数周–数月） | 高 | P2 |
+| SCP sensor attach | ✅ | `beryl_scp_transport` + `beryl_sensorhub` 开机自动加载，SMC release + mbox3 direct IPI + 27 传感器枚举 + IIO | — | — |
+| GPU（PowerVR BXM-8-256） | ❌ | **阻塞：** Volcanic 架构，Mesa `!46720` 已合入 `bxm-8-256.h`，上游 `drm/imagination` 尚无 Volcanic KM 与公开固件（已在 `imagination/linux-firmware` 提交 issue 跟踪）；备选是移植公开 DDK 25.1 KM | 高 | P2 |
 
 ### 显示与输入
 
@@ -147,9 +147,9 @@ UFS/DRAM/PMIC/CONNSYS 的 gate 关错会死机；WiFi 初始化会直接写 SPMI
 
 | 硬件 / 功能 | 状态 | 还需要什么 | 难度 | 优先级 |
 | --- | --- | --- | --- | --- |
-| 加速度 / 陀螺仪 | ❌ | 从 dtbo 确认型号；i2c + pinctrl + 主线驱动 | 中 | P2 |
-| 磁力计 | ❌ | 同上 | 中 | P2 |
-| 接近 / 环境光 | ❌ | 同上 | 中 | P2 |
+| 加速度 / 陀螺仪 | ✅ | ST `lsm6dsvq` 经 SCP IIO 已工作（sysfs + triggered buffer + `iio-sensor-proxy`）；后续补实机旋转 `mount-matrix` 校验与 Orbital 自动旋转接入 | — | — |
+| 磁力计 / 罗盘 | ✅ | QST `qmc6308`（`CONFIG_CMD` `boardid1=3`）+ 倾斜补偿 `IIO_ROT` 已工作；后续可校准 `mount-matrix` 与硬铁偏置 | — | — |
+| 环境光 / 接近 | 🚧 | SI `sip1328_als` 环境光已工作；`virtual_ps` 接近传感器未接 IIO 通道 | 低 | P2 |
 
 ### 系统与软件
 

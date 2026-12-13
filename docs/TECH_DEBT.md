@@ -39,8 +39,8 @@
 
 | 项 | 位置 | 为什么 | 风险 | 正规做法 |
 | --- | --- | --- | --- | --- |
-| 🟡 RTC 直接 PMIF 字节事务 | `drivers/mt6685_rtc/`：硬编码 SID 9、base `0x580`、PMIF `0x1c804000` | 没有 MT6855 SPMI 控制器 | 依赖 `wmt_drv` 已初始化 PMIF；无 alarm；与 WMT 共用硬件 | SPMI controller + MT6685 MFD + 完整 RTC 驱动 |
-| 🟡 `softdep mt6685_rtc pre: wmt_drv` | `/etc/modprobe.d/beryl-rtc.conf` | RTC 的 PMIF 访问依赖 WMT 先初始化 | 顺序脆弱 | SPMI 控制器后去掉 |
+| 🟡 RTC 直接 PMIF 字节事务 | `drivers/mt6685_rtc/`：硬编码 SID 9、base `0x580`、PMIF `0x1c804000` | 没有 MT6855 SPMI 控制器 | 依赖 `beryl_pmif` 仲裁 SWINF2；无 alarm；与 WMT 共用硬件 | SPMI controller + MT6685 MFD + 完整 RTC 驱动 |
+| 🟡 `softdep mt6685_rtc pre: beryl_pmif` | `/etc/modprobe.d/beryl-rtc.conf` | RTC 的 PMIF 访问依赖共享 SWINF2 仲裁层先就绪 | 仍有模块顺序依赖（depmod + softdep） | SPMI 控制器后去掉 |
 | 🟡 RTC 模块 probe 时回拨系统时间 | 内核 `rtc_hctosys` + 模块加载 | 没有早期 RTC | 日志/时间跳变（实测跳到 2010） | 早期 RTC 或让 timesyncd 处理 |
 | 🔴 initramfs 不能持有 `/dev/watchdog` | `rootfs/initramfs/init` | 否则 systemd 无法接管 | 曾出现 `busybox watchdog -T 60` 占狗 | 保持：正常路径不碰看门狗 |
 | 🟢 `WATCHDOG_SYSFS=y` + `RuntimeWatchdogSec=15` | config / drop-in | systemd 通过 sysfs 枚举 watchdog；mtk-wdt 上限 31 s | 15 s 是安全值 | 保持 |
@@ -57,6 +57,7 @@
 | 🟡 `beryl-hwclock` 用 busybox hwclock | unit | trixie 没有 `util-linux-extra`（hwclock） | busybox 语义/选项不同 | 若可用则换 util-linux |
 | 🟡 `udhcpd` + NM 静态 usb0 | units | USB 救援链路要固定 IP/DHCP | 两个网络管理组件 | NM shared/dnsmasq 单一路径 |
 | 🟢 `beryl-console` 直写 `/dev/tty0` | unit | 开机仪表盘 | 会覆盖 getty 首屏 | plymouth/motd |
+| 🟡 userdata = BTRFS；Docker overlay2 on btrfs | `rootfs/initramfs/init` 双模、`build_debian.sh` `FS=btrfs`、`beryl-resize`、`daemon.json` | BTRFS 已迁移并验证；Docker 仍用 overlay2，官方推荐 backing 是 ext4/xfs，BTRFS 上可用但非官方支持 | fastboot 37 不能刷 userdata（AVB footer 读分区失败），必须用 platform-tools 34；overlay2 在 BTRFS 上的长期稳定性未大规模验证 | 优先保持 `prebuilt/tools/fastboot`；Docker 数据可改放 ext4 loop 继续 overlay2，或切 Docker btrfs driver（需独立 Btrfs 块设备）；ext4 回退镜像保留 |
 
 ## 5. 构建与可复现性（最需要补的）
 
@@ -83,8 +84,9 @@
 10. **DTB 不随 `boot_a` 更新**：改触摸/按键/cpufreq 等 DT 配置后，必须用
     `scripts/dtb/build-flashables.sh` 重建并刷 `vendor_boot_a`/`dtbo_a`；
     背光还要先跑 `scripts/dtb/build-backlight.sh`（dsi0 时钟桩）。
-11. 触摸依赖 MT6369 VTP（`mt6369_vtp`）和 WMT 初始化的 PMIF；不要单独卸载
-    `wmt_drv`，也不要删 `softdep`。
+11. 触摸依赖 MT6369 VTP（`mt6369_vtp`）和共享 `beryl_pmif` 仲裁的 SWINF2；
+    不要单独卸载 `beryl_pmif`，也不要删 `softdep`。`wmt_drv` 已不再是
+    PMIF 依赖。
 12. **不要**为了背光强制开 DISP/DSI gate；已实测会破坏 LK 的 live 画面。
     背光走 VM command/DSI_START，不需要开 gate。
 13. 显示主路径是 KMS route 2（DSC，60 Hz）；`simpledrm` 仍注册为 fb1 回退。
@@ -98,9 +100,10 @@
 
 | 项 | 位置 | 为什么 | 风险 | 正规做法 |
 | --- | --- | --- | --- | --- |
-| 🟡 MT6369 VTP regulator 走 PMIF | `drivers/mt6369_vtp/`：SPMI SID 5，EN `0x1c15`，VOSEL `0x1da5`，3.0 V | 没有 mainline SPMI/regulator；触摸 `vtouch-supply` 需要 3.0 V | 依赖 `wmt_drv` 先初始化 PMIF；always-on，不能调压 | SPMI controller + MT6369 MFD/regulator |
+| 🟡 MT6369 VTP regulator 走 PMIF | `drivers/mt6369_vtp/`：SPMI SID 5，EN `0x1c15`，VOSEL `0x1da5`，3.0 V | 没有 mainline SPMI/regulator；触摸 `vtouch-supply` 需要 3.0 V | 依赖 `beryl_pmif` 仲裁 SWINF2；always-on，不能调压 | SPMI controller + MT6369 MFD/regulator |
 | 🟡 MT6363 按键 25 ms 轮询 | `drivers/mt6363_keys/`：PMIF SID 4，TOPSTATUS `0x1e` | vendor 的 PMIC 按键是 IRQ 驱动（release_irq）；mainline 没有 MT6363 key 驱动 | 轮询唤醒；极短按可能丢；debounce 固定 | MT6363 MFD + key IRQ 驱动 |
-| 🟡 `softdep ... pre: wmt_drv` | `mt6363_keys`/`mt6369_vtp`/`mt6685_rtc` | PMIF 由 WMT 初始化 | 加载顺序脆弱 | SPMI controller 后去掉 |
+| 🟡 `softdep ... pre: beryl_pmif` | `mt6363_keys`/`mt6369_vtp`/`mt6685_rtc` | SWINF2 由共享 `beryl_pmif` 仲裁 | 仍有模块顺序依赖（depmod + softdep） | 真正的 SPMI controller 就绪后去掉 |
+| 🟡 `beryl_pmif` 共享 SWINF2 仲裁层 | `drivers/beryl_pmif/`：全局 spinlock + 裸 PMIF 寄存器；`wmt_drv` 仍单独 ioremap `PMIF_SPMI_M` 0x000–0x1ff | 主线没有 MT6855 SPMI controller，四个模块共用同一 SWINF2 通道 | 仍是裸寄存器访问；锁内忙等最坏 ~12 ms；与未来 `spmi-mtk-pmif` 争用风险 | `spmi-mtk-pmif` 加 MT6855 compatible + MT6363 MFD/regulator 就绪后，删除 `beryl_pmif` 及所有 softdep |
 | 🟢 触摸坐标不校准 | 驱动 `focaltech-ft3519.c` + `fragments/touch` | 原先 `focaltech,x-max = <1057>` 把有效宽度拉伸到 1080；实测自然坐标更准，已删除校准和 DT 属性 | 边缘可能有 1–2% 的控制器/面板几何差异 | 保持自然坐标；若换屏再按 panel geometry 校准 |
 | 🟡 Shared GPIO proxy | defconfig `CONFIG_GPIO_SHARED_PROXY=y` | vendor `focaltech,reset-gpio` 和标准 `reset-gpios` 同时占用 GPIO3/22；panel `led-en-gpios` 也参与 | 双占用被 proxy 掩盖；行为依赖 vendor 属性 | 干净 DT，单一 owner；修 panel/touch pinctrl |
 | 🟡 背光走 LK DSI handover | `kernel/patches/0022–0024` + `fragments-base/backlight` + `fragments/backlight-panel` | 没有 DSC；复用 LK 的 video stream 和 DSI VM command engine 发 DCS `0x51/0x53`、`0x28/0x10/0x11/0x29` | VM engine/0x10 sleep 时序未文档化；DPMS 不可用；依赖 LK 的 DSI 初始化 | KMS route 2 DSC 已可用（60 Hz）；DPMS 后再换成标准 panel/backlight |
@@ -112,7 +115,7 @@
 | 🔴 不要强制开 DISP/DSI gate | `kernel/patches/wip/0003-...-enable-disp-gates.patch`（仅参考，不应用） | 曾为背光尝试直接开 gate | 会把 LK 的 live DSI 画面打成绿色条纹，甚至硬挂；KMS/DSC 不需要手动开 gate | 保持 DTS/驱动正常上电；不要用于生产 |
 | 🟢 软件关屏兜底 | `rootfs/debian13/usr/local/sbin/beryl-screen` | 背光可用后首选 `bl_power`；软件黑屏仍保留 | 不是面板断电 | 保持 |
 | 🟡 横屏由 Orbital 自己旋转场景 | Orbital 仓库 `qml/Main.qml`（`contentItem`）+ `src/main.cpp`（`display/orientation`）+ `beryl-screen orbital landscape` | Qt 6.8 linuxfb 没有 rotation 参数；交换 `contentItem` 尺寸并旋转 90°，Overlay/Popup 随之旋转；横屏侧栏改为场景内自绘面板（标准 Drawer 是 Popup，坐标不能正确映射） | 依赖 Qt Quick 根 item 的尺寸/变换内部行为；窗口 resize 后必须重新应用；布局宽度要用 `sceneWidth`；Popup 位置要经过 `sceneToWindow()` 映射 | Qt linuxfb 原生 rotation、eglfs/KMS（带 plane rotation）或 Wayland 合成器 |
-| 🔴 传感器 / 自动横屏 | 传感器在 SCP sensor hub 的 `i2c@14024000`；SCP 固件内含 `lsm6dsvxx`/`bmi2xy` + `qmc6308`/`mmc5603` | AP 侧只有厂商 `sensorhub.ko`（6.12 GKI）；主线没有 MT6855 SCP remoteproc + IPI + sensorhub；磁力计也在同一 SCP 总线，没有 AP i2c 捷径 | 直接 reset `0x0c540000` 或抢 SCP 的 i2c 可能挂死；vendor 模块不能加载进 7.4 | 移植 MT6855 SCP + sensorhub，暴露 IIO 后用 iio-sensor-proxy 驱动自动旋转 |
+| 🟡 SCP sensorhub out-of-tree attach 栈 | `drivers/scp_sensor/`（`beryl_scp_transport.ko` + `beryl_sensorhub.ko`）+ `beryl-sensors.conf` | LK 预载并认证签名 RV55 `scp.img`，AP 通过 SMC `0xc2000528/op3` 释放 core0 并走 mbox3 direct IPI + `scp_share` ring 桥接到标准 IIO；跳过 DVFS/clock/regulator/EMI MPU；`qmc6308` 需下发小米私有 `CONFIG_CMD` `boardid1=3`；平台设备无 OF 节点，使用 identity `mount-matrix` 兜底 | 依赖 LK 预载的签名固件和 mbox3 共享通道；未实现 SCP recovery 重载；`mount-matrix` 与 `mag_board_id`（3 非 NFC / 4 NFC）需按板级 SKU 核对 | 主线化 `mtk_scp` RV55 支持与上游 sensorhub/IIO 驱动；在干净 DTS 中补充 `mount-matrix` 与 SKU 识别 |
 | 🟡 USB role 启动报 `none` | `0017/0018` + `fragments/usb-otg` | MUSB glue 只设 PHY，没有真正设 role switch；Android 语义与 mainline 不同 | host 需手动切；role 状态不可信 | TCPC/OTG 完整驱动 + 标准 role switch |
 | 🔴 运行时 DTB 由重建 dtbo/vendor_boot 提供 | `scripts/dtb/build-backlight.sh` / `build-flashables.sh` | stock dtbo 是 MTK 签名表；重建后 unsigned，依赖 LK-patched unlock；背光还需要 dsi0 时钟桩 | dtbo/时钟桩错会 bootloop 或无背光；必须保留 stock 备份 | 干净 DTS + 标准 boot flow |
 | 🟢 `=m` 模块已裁剪 | `kernel/configs/mt6855_beryl_defconfig` | curated savedefconfig 约 620 行；`DRM_MEDIATEK=y`，display 选项内置；只剩 `DRM_POWERVR=m` 和其选中的 DRM helper 模块（不构建） | 这些模块默认流水线不构建，需要时手动 `make modules` | 保持；WIP 驱动稳定后再决定 |
@@ -123,7 +126,7 @@
 | --- | --- |
 | `clk-mt6855` 核心时钟树 | `clk_ignore_unused`、i2c 26 MHz 兜底、I2C0 CLR gate 直写 |
 | `mt6855-scpsys` 完整域 | `pd_ignore_unused`、部分直写电源域 |
-| SPMI controller + MT6685/6369 MFD | RTC 的 PMIF 直写与 `softdep`、`mt6369_vtp`、WMT 的部分 SPMI 直写 |
+| SPMI controller + MT6685/6369 MFD | `beryl_pmif`、RTC 的 PMIF 直写与 `softdep`、`mt6369_vtp`、WMT 的部分 SPMI 直写 |
 | MT6363 MFD + key IRQ | `mt6363_keys` 轮询与 `softdep` |
 | 干净 DTS + vendor_boot 构建 | 原厂 DTB、framebuffer `nomap` 硬编码（改 DRM）、shared GPIO proxy |
 | `mediatek-drm` + panel + DSC（route 2，60 Hz） | `simpledrm`/`fbcon` 回退、`nomap` 保留区（回退仍需要）、fixed-clock 桩（等 clk 驱动） |

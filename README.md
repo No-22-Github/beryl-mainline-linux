@@ -27,17 +27,18 @@ is blocked on unpublished firmware.
 | **Hardware backlight / brightness** | ✅ Working | DCS `0x51/0x53` through the panel driver (KMS or LK handover); `/sys/class/backlight/o17-38-0c-0a`, 0..4095 with a minimum of 16; `bl_power` = `0x28/0x10` screen off and `0x11/0x29` wake; Orbital's brightness slider works |
 | **Refresh rate** | ✅ 60 Hz | Panel supports 60/90/120 Hz; KMS route 2 DSC runs 60 Hz. 90/120 Hz is deferred on purpose: without a GPU (all rendering is CPU/software) the gain is small, and the DDIC needs panel FFC tables plus a cold power cycle to leave the high-rate trim state |
 | **Software screen off** | ✅ Working | DCS `bl_power` is the preferred off/on path; `beryl-screen {off,on,orbital}` remains the software-blackout fallback |
-| **UFS Storage (Samsung 128 GB)** | ✅ Working | `ufs-mediatek` + `sd`, full 108 GB ext4 `userdata` (`/dev/sdc73`) |
+| **UFS Storage (Samsung 128 GB)** | ✅ Working | `ufs-mediatek` + `sd`, full 108 GB BTRFS `userdata` (`/dev/sdc73`), grown online from a 2 GB image |
 | **USB 2.0 Gadget (`musb-hdrc` + `phy-mtk-tphy`)** | ✅ Working | CDC-ECM USB Ethernet (`172.16.42.1/24`), OpenSSH over USB |
 | **Hardware Watchdog (`mtk-wdt`)** | ✅ Working | systemd owns `/dev/watchdog` (`RuntimeWatchdogSec=15`, mtk-wdt max is 31 s) with `CONFIG_WATCHDOG_SYSFS=y`; kernel auto-kick (`WATCHDOG_HANDLE_BOOT_ENABLED=y`) remains the boot-time fallback |
 | **Onboard Wi-Fi (MT6631 CONNAC 1.x)** | ✅ Working | `btif_drv` + `mtk_wifi_shim` + `wmt_drv` + `wmt_chrdev_wifi` + `wlan_drv_gen4m_6855` ported to Linux `7.4.0-rc6`. **Fully kernel-side**: ROM patch info resolved from `/vendor/firmware`, WMT/CONNSYS initialised by `wmt_drv` itself, WiFi powered on by the driver (`auto_power_on=1`) — no `wmt_loader`, no `wmt_launcher`, no custom bring-up script. Board NVRAM (real MAC + RF calibration) extracted from the stock `nvram` partition and loaded via `request_firmware` (`/vendor/firmware/WIFI_NVRAM.bin`), so the MAC is stable across boots. Modules auto-load through `modules-load.d`/`modprobe` dependencies; the network is managed by NetworkManager (which drives `wpa_supplicant` over D-Bus). Cold-boot verified: `wlan0` auto-associates, DHCP + DNS + HTTP/`apt` work. See `docs/WIFI_L1_PROGRESS.md` §6–§7 and `docs/SYSTEMD_DOCKER.md` |
 | **Battery / Charger (MT6375 on `i2c@11b20000`)** | ✅ Working | In-tree driver (`kernel/patches/0025` → `drivers/power/supply/mt6375_beryl.c`, `CONFIG_BATTERY_MT6375_BERYL=y`): `/sys/class/power_supply/battery` exposes status/capacity/voltage/current/temp, and `charge_enable` gives switch-style charge stop/resume. Needs `kernel/patches/0002-i2c-mt65xx-mt6855-support.patch` so `i2c-mt65xx` probes (MT6855 has no mainline clock driver yet) |
 | **Init / Service Manager** | ✅ Working | standard busybox initramfs (`mount` + `switch_root /sbin/init`) → systemd 257, udev, persistent journald, timesyncd, zram swap, PID-1 watchdog. See `docs/SYSTEMD_DOCKER.md` |
 | **Network Management** | ✅ Working | NetworkManager 1.52 + wpa_supplicant (nl80211) + `iw`. Wi-Fi and USB profiles preconfigured; `nmcli` manages `wlan0`, `iw` provides full nl80211 diagnostics |
-| **Docker** | ✅ Working | `docker.io` 26 (containerd/runc), overlay2 on the 108 GB ext4 userdata, nftables + legacy iptables, bridge/veth/macvlan/vxlan kernel support. See `docs/SYSTEMD_DOCKER.md` |
+| **Docker** | ✅ Working | `docker.io` 26 (containerd/runc), overlay2 on the 108 GB BTRFS userdata (tested; not Docker's officially recommended backing), nftables + legacy iptables, bridge/veth/macvlan/vxlan kernel support. See `docs/SYSTEMD_DOCKER.md` |
 | **Hardware RTC (MT6685 on SPMI)** | ✅ Working | minimal out-of-tree `drivers/mt6685_rtc` (SPMI SID 9 via the AP PMIF registers, same primitives as `wmt_drv`): read/set time, registered as `rtc0`; `beryl-hwclock.service` saves the clock on shutdown. Used by the kernel/`systemd-timesyncd` when NTP is unavailable |
+| **Sensors (SCP sensor hub / IIO)** | ✅ Working | `beryl_scp_transport` + `beryl_sensorhub` attach to the LK-preloaded RV55 `scp.img` (secure SMC release + mbox3 direct IPI), enumerating 27 sensors and exposing standard IIO devices (`lsm6dsvq` accel/gyro, `qmc6308` mag + tilt-compensated compass, `sip1328_als` light, step counter) with triggered buffer & `iio-sensor-proxy` support |
 | **USB Host / Type-C Hub** | 🚧 Partial | MUSB dual-role + MT6375 TCPC patches are in; gadget/`usb0` is stable, but the role switch reports `none` at boot and host mode needs a manual role switch. No reliable automatic ID/VBUS detection |
-| **GPU (PowerVR IMG BXM-8-256, `35.3.408.101`)** | ⛔ Blocked (firmware) | Upstream `drm/imagination` needs `powervr/rogue_35.3.408.101_v1.fw`, still unpublished (request not yet filed). Mesa has BXM-8-256 device info since 2026-12; fallback is porting the public vendor DDK 25.1 KM. See `docs/GPU_ORBITAL_FEASIBILITY.md` |
+| **GPU (PowerVR IMG BXM-8-256, `35.3.408.101`)** | ⛔ Blocked (Volcanic FW/KM) | Volcanic core; Mesa merged `bxm-8-256.h` in `mesa/mesa!46720`, and a firmware tracking request has been filed on `gitlab.freedesktop.org/imagination/linux-firmware`, but upstream Volcanic kernel support and firmware are not released yet. Fallback is porting the public vendor DDK 25.1 KM. See `docs/GPU_ORBITAL_FEASIBILITY.md` |
 
 ---
 
@@ -66,11 +67,12 @@ is blocked on unpublished firmware.
 │       ├── live_mt6855_beryl.dts                # Reference copy of the live vendor DT
 │       ├── fragments/                           # Verified DTS fragments (pinctrl/cpufreq/keys/thermal/scpsys/usb/touch/backlight-panel)
 │       ├── fragments-base/                      # Source-merged into vendor_boot base (dsi0 clock stubs)
-│       ├── fragments-wip/                       # KMS/DSC/Goodix experiments (not applied)
+│       ├── fragments-kms/                       # Production KMS route 2 DSC fragments (build-kms.sh only)
+│       ├── fragments-wip/                       # Abandoned DSI/Goodix experiments (not applied)
 │       ├── mt6855.dtsi                          # Clean minimal SoC DTSI (WIP for upstreaming)
 │       └── mt6855-xiaomi-beryl.dts              # Clean minimal board DTS (WIP for upstreaming)
 ├── drivers/
-│   ├── mt6375_batt/                             # Out-of-tree MT6375 battery/charger driver (power_supply + charge switch)
+│   ├── beryl_pmif/                              # Shared AP PMIF SWINF2 arbiter (wmt_drv, mt6363_keys, mt6369_vtp, mt6685_rtc)
 │   ├── mt6363_keys/                             # PMIC POWER / VOL-UP polling key driver
 │   ├── mt6369_vtp/                              # MT6369 VTP 3.0 V regulator (touch supply)
 │   ├── mt6685_rtc/                              # Minimal MT6685 hardware RTC (read/set time over SPMI PMIF)
@@ -130,10 +132,13 @@ is blocked on unpublished firmware.
 scripts/prepare_kernel_tree.sh   # once per volume: base + patches + DTS
 scripts/build_kernel.sh          # Image + DTB -> prebuilt/, packs boot-mainline.img
 scripts/build_initramfs.sh       # busybox initramfs -> prebuilt/init_boot-linux.img
+scripts/build_beryl_pmif.sh      # shared AP PMIF arbiter -> prebuilt/modules
 scripts/build_wifi_modules.sh    # CONNAC/WMT stack -> prebuilt/modules
 scripts/build_rtc_module.sh      # MT6685 RTC -> prebuilt/modules
 scripts/build_mt6363_keys.sh     # PMIC keys -> prebuilt/modules
 scripts/build_mt6369_vtp.sh      # VTP regulator -> prebuilt/modules
+scripts/build_scp_transport.sh   # SCP mbox/IPI transport -> prebuilt/modules
+scripts/build_sensorhub.sh       # SCP sensorhub IIO -> prebuilt/modules
 scripts/fetch_docker_cli.sh      # arm64 docker CLI (trixie docker.io ships no CLI)
 rootfs/debian13/build_debian.sh  # systemd rootfs -> prebuilt/userdata-debian.img
 ```
@@ -145,7 +150,7 @@ and the source of truth; it is not auto-regenerated because
 `build_kernel.sh` produces the `boot_a` kernel
 Image only; the runtime DTB lives in `vendor_boot_a`/`dtbo_a`.  The current
 KMS route 2 DSC display setup uses the mmsys fragment
-(`kernel/dts/fragments-wip/kms/`) source-merged into the base plus the
+(`kernel/dts/fragments-kms/dts.fragment`) source-merged into the base plus the
 `panel-full-init` dtbo fragment:
 
 ```sh

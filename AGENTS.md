@@ -55,22 +55,27 @@ Run from the repository root, in this order:
 scripts/prepare_kernel_tree.sh   # once per volume: base + patches + DTS
 scripts/build_kernel.sh          # Image -> prebuilt/boot-mainline.img
 scripts/build_initramfs.sh       # -> prebuilt/init_boot-linux.img
+scripts/build_beryl_pmif.sh      # beryl_pmif.ko + .symvers (must precede users)
 scripts/build_wifi_modules.sh    # CONNAC/WMT -> prebuilt/modules
 scripts/build_rtc_module.sh      # mt6685_rtc.ko
 scripts/build_mt6363_keys.sh     # mt6363_keys.ko
 scripts/build_mt6369_vtp.sh      # mt6369_vtp.ko
+scripts/build_scp_transport.sh   # beryl_scp_transport.ko + .symvers
+scripts/build_sensorhub.sh       # beryl_sensorhub.ko (needs transport .symvers)
 scripts/fetch_docker_cli.sh      # once: prebuilt/docker-cli/docker
-rootfs/debian13/build_debian.sh  # -> prebuilt/userdata-debian.img
+rootfs/debian13/build_debian.sh  # -> prebuilt/userdata-debian.img (ext4)
+FS=btrfs rootfs/debian13/build_debian.sh  # -> prebuilt/userdata-btrfs.img
 scripts/check_patch_series.sh    # optional: apply + build every patch alone
 ```
 
-`check_patch_series.sh` resets the kernel volume to the base commit and
-verifies that each patch applies (and, by default, compiles) on its own; it
-restores the prepared tree afterwards. Use `BUILD=0` for a fast apply-only
-check.
+`check_patch_series.sh` resets the kernel volume to the base commit, applies
+the patches cumulatively and (by default) compiles after each one; it restores
+the prepared tree afterwards. Use `BUILD=0` for a fast apply-only check.
 
 The MT6375 battery/charger is built into the kernel (`kernel/patches/0025`,
-`CONFIG_BATTERY_MT6375_BERYL=y`); there is no battery module to build.
+`CONFIG_BATTERY_MT6375_BERYL=y`); patch `0040` adds the shared `mt6375_pmu`
+0x34 mutex used by the battery and TCPC drivers. There is no battery module to
+build.
 
 Runtime DTB (after changing `kernel/dts/fragments/`; needs a stock `dtbo_a`
 image, see `scripts/dtb/README.md`):
@@ -110,7 +115,8 @@ fastboot flash init_boot_a prebuilt/init_boot-linux.img
 # only when the DTB changed:
 # fastboot flash vendor_boot_a scripts/dtb/out/vendor_boot-mainline-merged.img
 # fastboot flash dtbo_a        scripts/dtb/out/dtbo_a-beryl.img
-fastboot flash userdata prebuilt/userdata-debian.img
+# userdata: platform-tools 34 (37 fails with "Failed reading from userdata")
+prebuilt/tools/fastboot flash userdata prebuilt/userdata-btrfs.img
 fastboot reboot
 ```
 
@@ -129,15 +135,18 @@ ping -c1 223.5.5.5
 
 ## Repository map
 
-- `kernel/patches/` — working series `0001`–`0039`; `wip/` holds abandoned or
+- `kernel/patches/` — working series `0001`–`0040`; `wip/` holds abandoned or
   dangerous experiments (forced DISP gates, wrong Goodix panel, SPI clock
   fallback, 90/120 FFC reference) that are **not** applied.
 - `kernel/configs/` — defconfig; `kernel/dts/` — stock simplefb DTS, live DT
   reference, `fragments/` (working), `fragments-base/` (source-merged into the
-  vendor_boot base) and `fragments-wip/`.
-- `drivers/` — out-of-tree: `wlan_gen4m` (+ WMT/BTIF/shim),
-  `mt6363_keys`, `mt6369_vtp`, `mt6685_rtc` (the battery/charger now lives
-  in-tree in `kernel/patches/0025`).
+  vendor_boot base), `fragments-kms/` (KMS route 2 DSC production set) and
+  `fragments-wip/` (abandoned experiments).
+- `drivers/` — out-of-tree: `beryl_pmif` (shared AP PMIF SWINF2 arbiter),
+  `wlan_gen4m` (+ WMT/BTIF/shim), `mt6363_keys`, `mt6369_vtp`,
+  `mt6685_rtc`, `scp_sensor` (`beryl_scp_transport` + `beryl_sensorhub` IIO),
+  plus manual-only diagnostic modules `scp_probe`/`scp_release` (the
+  battery/charger now lives in-tree in `kernel/patches/0025`).
 - `rootfs/initramfs/init` — busybox init (mount/switch_root + rescue path).
 - `rootfs/debian13/` — rootfs Dockerfile, build script, systemd units/NM config.
 - `scripts/` — build/deploy helpers (all idempotent); `scripts/dtb/` builds
@@ -153,14 +162,26 @@ ping -c1 223.5.5.5
 - Kernel/console logs: `journalctl -b`, `dmesg`, `/var/log/initramfs.log`.
 - Wi-Fi driver log level: `cat /proc/net/wlan/dbgLevel`, set at runtime with
   `echo 0xFF:0x2f > /proc/net/wlan/dbgLevel` (default is quiet `0x03`).
-- RTC depends on `wmt_drv` having initialised the PMIF; `softdep mt6685_rtc pre:
-  wmt_drv` is intentional. The same applies to `mt6363_keys` and `mt6369_vtp`.
+- RTC, keys and VTP now depend on the shared `beryl_pmif` SWINF2 arbiter,
+  not on `wmt_drv`; `softdep ... pre: beryl_pmif` is intentional.
 - Battery is built in: `/sys/class/power_supply/battery` must exist before
   userspace (no `mt6375_beryl.ko` module any more).
+- Filesystems: `#101` has BTRFS/F2FS built in; userdata is now BTRFS
+  (`FS=btrfs` image, dual-mode initramfs, `beryl-resize` grows it online).
+  Docker still uses overlay2 (backing BTRFS works in testing, but is not
+  officially recommended). Use platform-tools 34 for `userdata`; fastboot 37
+  fails with "Failed reading from userdata".
 - Touch: `dmesg | grep -i ft3519`, `i2cdetect -y 0` should show `0x38` as `UU`;
   no service/rebind is needed. It uses `/dev/input/event2`.
 - Keys: VOL-DOWN is `mtk-kpd`; VOL-UP/POWER are polled by `mt6363_keys`.
   Use `evtest` and do not confuse a POWER shutdown with a crash.
+- Sensors: `beryl_scp_transport` + `beryl_sensorhub` auto-load at boot via
+  `beryl-sensors.conf` and expose `beryl-als`, `beryl-accel`, `beryl-gyro`,
+  `beryl-mag` (+ tilt-compensated compass), and `beryl-steps` under
+  `/sys/bus/iio/devices/iio:device*`. `beryl_sensorhub` sends Xiaomi's
+  `mag_board_id=3` `CONFIG_CMD` so `qmc6308` outputs non-zero calibrated data
+  (use `mag_board_id=4` on NFC SKUs). Check `dmesg | grep -E 'SCP A|sensor_ready|beryl_sensorhub'`
+  and `systemctl status iio-sensor-proxy`.
 - Display (KMS route 2 DSC): `cat /sys/class/drm/card0-DSI-1/status` (connected),
   `enabled`, `modes`; `/proc/fb` should list `mediatekdrmfb` as `fb0`;
   `dmesg | grep mediatek-drm` should show the three components bound.

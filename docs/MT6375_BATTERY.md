@@ -3,8 +3,9 @@
 The driver is **in-tree** since 2026-12-11:
 `kernel/patches/0025-power-supply-mt6375-beryl-battery.patch` adds
 `drivers/power/supply/mt6375_beryl.c`; `CONFIG_BATTERY_MT6375_BERYL=y` builds
-it in. There is no module, no `modules-load.d` entry and no separate build
-step any more.
+it in. `kernel/patches/0040-mt6375-pmu-shared-lock.patch` adds the shared
+`mt6375_pmu` layer used by both this driver and the TCPC driver. There is no
+module, no `modules-load.d` entry and no separate build step any more.
 
 It provides:
 
@@ -12,6 +13,33 @@ It provides:
 | --- | --- |
 | `/sys/class/power_supply/battery` | `status`, `capacity`, `voltage_now`, `current_now`, `temp`, `online`, `present`, `health`, `technology` |
 | `/sys/devices/platform/mt6375-battery/charge_enable` | switch-style charge control: `0` = stop charging, `1` = resume |
+
+## Shared 0x34 arbitration (patch 0040)
+
+The Type-C TCPC driver (`tcpci_mt6375.c`, bound at `0x4e`) also touches the
+PMU/charger block at `0x34`: it acks the PMU interrupt bank and toggles the
+OTG boost. The I2C core only serialises single transfers, so the two drivers'
+read-modify-write sequences could clobber each other. `mt6375_pmu.c`
+(`CONFIG_MT6375_PMU=y`, selected by both drivers) owns one global mutex:
+
+- `mt6375_pmu_read/write/update_bits()` for single operations;
+- `mt6375_pmu_lock_bus()/unlock_bus()` plus the `*_locked` variants to keep a
+  multi-transfer sequence atomic.
+
+Three sequences rely on this:
+
+1. `charge_enable_store()` uses `mt6375_pmu_update_bits(0x20, CHG_TOP1_EN)`, so
+   it cannot overwrite the OTG enable bit in the same register.
+2. `mt6375_otg_set_boost()` holds the bus lock across the whole
+   `TM_PAS_CODE1 = 0x69` unlock window (four bias-register updates) and the
+   `0x00` relock; no ADC transaction can be inserted while unlocked.
+3. `mt6375_adc_raw()` holds the lock across trigger → poll → result read, so
+   another `0x34` access cannot retrigger the one-shot ADC and return the wrong
+   channel.
+
+No DT change is involved; both drivers remain built-in. The proper long-term
+replacement is still an MT6375 MFD + standard i2c child drivers (see
+`docs/TECH_DEBT.md`).
 
 ## Hardware background
 
