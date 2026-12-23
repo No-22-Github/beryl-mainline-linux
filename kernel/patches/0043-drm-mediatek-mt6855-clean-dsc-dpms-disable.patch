@@ -1,0 +1,36 @@
+From: beryl-mainline-linux <beryl@local>
+Subject: [PATCH] drm/mediatek: drain DSC video stream cleanly in mtk_output_dsi_disable()
+
+Drain the active video frame to EOF (VM_DONE) inside mtk_output_dsi_disable()
+before mtk_crtc_ddp_hw_fini() stops OVL/DSC, pause the upstream pipeline at
+frame boundary, and reset DSI. Skip redundant VM_DONE wait in mtk_dsi_poweroff()
+when DSI is already in command mode.
+---
+--- a/drivers/gpu/drm/mediatek/mtk_dsi.c
++++ b/drivers/gpu/drm/mediatek/mtk_dsi.c
+@@ -958,7 +958,10 @@
+ 	 */
+ 	mtk_dsi_stop(dsi);
+ 
+-	mtk_dsi_switch_to_cmd_mode(dsi, VM_DONE_INT_FLAG, 500);
++	if (readl(dsi->regs + DSI_MODE_CTRL) & MODE)
++		mtk_dsi_switch_to_cmd_mode(dsi, VM_DONE_INT_FLAG, 500);
++	else
++		mtk_dsi_set_cmd_mode(dsi);
+ 	mtk_dsi_reset_engine(dsi);
+ 	mtk_dsi_lane0_ulp_mode_enter(dsi);
+ 	mtk_dsi_clk_ulp_mode_enter(dsi);
+@@ -1005,6 +1008,13 @@
+ {
+ 	if (!dsi->enabled)
+ 		return;
++
++	if (dsi->dsc && (readl(dsi->regs + DSI_MODE_CTRL) & MODE)) {
++		mtk_dsi_stop(dsi);
++		mtk_dsi_switch_to_cmd_mode(dsi, VM_DONE_INT_FLAG, 500);
++		mtk_dsi_video_pipeline_pause(dsi);
++		mtk_dsi_reset_engine(dsi);
++	}
+ 
+ 	dsi->enabled = false;
+ }
