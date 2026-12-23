@@ -1,0 +1,22 @@
+#!/bin/bash
+set -euo pipefail
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+mkdir -p "$XDG_RUNTIME_DIR"
+chmod 700 "$XDG_RUNTIME_DIR"
+export NODEVICE_SELECT=1
+export LD_PRELOAD=/opt/hybris/lib/libberyl_kms_gbm.so
+export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/beryl_pvr_icd.aarch64.json:/usr/share/vulkan/icd.d/lvp_icd.json
+export GALLIUM_DRIVER=zink
+export DENIAL_RENDER_AHEAD=0
+export DENIAL_SHELL_PROFILE=mobile
+export XDG_SESSION_TYPE=wayland
+export XDG_CURRENT_DESKTOP=Denial
+
+exec deniald \
+  --device /dev/dri/card0 \
+  --flutter-bundle /usr/lib/denial/flutter \
+  --wayland \
+  --no-xwayland \
+  --no-polkit-agent \
+  --no-sim-pin \
+  "$@"

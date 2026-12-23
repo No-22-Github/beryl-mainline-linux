@@ -31,6 +31,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         e2fsprogs \
         btrfs-progs \
         f2fs-tools \
+        dmsetup \
+        libwayland-client0 \
+        libwayland-egl1 \
+        libwayland-server0 \
         iio-sensor-proxy \
         libiio-utils \
         libinput10 \

@@ -1,0 +1,1 @@
+export HYBRIS_LD_LIBRARY_PATH="/vendor/lib64/mt6855:/vendor/lib64/egl/mt6855:/vendor/lib64/hw/mt6855:/vendor/lib64:/vendor/lib64/egl:/vendor/lib64/hw:/system/lib64:/apex/com.android.runtime/lib64/bionic"

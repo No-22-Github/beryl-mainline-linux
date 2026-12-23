@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""
+Mount Android system_a / vendor_a logical partitions from UFS 'super' read-only
+and expose Bionic + PowerVR user-space libraries for libhybris without touching
+/vendor/firmware (used by Wi-Fi).
+"""
+import os
+import struct
+import subprocess
+import sys
+import zipfile
+
+SUPER_DEV = "/dev/disk/by-partlabel/super"
+APEX_IMG = "/var/lib/beryl-gpu/com.android.runtime.img"
+
+
+def run(cmd, input_text=None, check=True):
+    return subprocess.run(cmd, input=input_text, text=True, check=check)
+
+
+def is_mountpoint(path):
+    return subprocess.run(["mountpoint", "-q", path]).returncode == 0
+
+
+def parse_lp_extents(dev_path, wanted):
+    real_dev = os.path.realpath(dev_path)
+    with open(real_dev, "rb") as f:
+        f.seek(0x1000)
+        magic, = struct.unpack_from("<I", f.read(8), 0)
+        if magic != 0x616C4467:
+            raise RuntimeError(f"bad LP geometry magic 0x{magic:08x}")
+        f.seek(0x3000)
+        hdr = f.read(256)
+        hm, _maj, _min, hdr_sz = struct.unpack_from("<IHHI", hdr, 0)
+        if hm != 0x414C5030:
+            raise RuntimeError(f"bad LP header magic 0x{hm:08x}")
+        p_off, p_num, p_sz, e_off, e_num, e_sz = struct.unpack_from("<IIIIII", hdr, 80)
+        f.seek(0x3000 + hdr_sz + p_off)
+        parts = f.read(p_num * p_sz)
+        f.seek(0x3000 + hdr_sz + e_off)
+        exts = f.read(e_num * e_sz)
+
+    result = {}
+    for i in range(p_num):
+        raw = parts[i * p_sz:(i + 1) * p_sz]
+        name = raw[:36].split(b"\x00", 1)[0].decode("ascii", "replace")
+        if name not in wanted:
+            continue
+        _attrs, first_ext, num_exts, _grp = struct.unpack_from("<IIII", raw, 36)
+        table = []
+        logical_sec = 0
+        for j in range(num_exts):
+            eraw = exts[(first_ext + j) * e_sz:(first_ext + j + 1) * e_sz]
+            num_sec, _ttype, tdata, _tsrc = struct.unpack_from("<QIQI", eraw, 0)
+            table.append(f"{logical_sec} {num_sec} linear {real_dev} {tdata}")
+            logical_sec += num_sec
+        if table:
+            result[name] = "\n".join(table) + "\n"
+    return result
+
+
+def ensure_dm_mount(dm_name, table, mount_dir):
+    os.makedirs(mount_dir, exist_ok=True)
+    dm_dev = f"/dev/mapper/{dm_name}"
+    if not os.path.exists(dm_dev):
+        run(["dmsetup", "create", "--readonly", dm_name], input_text=table)
+    if not is_mountpoint(mount_dir):
+        run(["mount", "-o", "ro", dm_dev, mount_dir])
+
+
+def main():
+    if not os.path.exists(SUPER_DEV):
+        print(f"beryl-mount-android-blobs: {SUPER_DEV} not found, skipping", file=sys.stderr)
+        return 0
+
+    tables = parse_lp_extents(SUPER_DEV, {"system_a", "vendor_a"})
+    if "system_a" not in tables or "vendor_a" not in tables:
+        print("beryl-mount-android-blobs: system_a or vendor_a not found in super", file=sys.stderr)
+        return 1
+
+    ensure_dm_mount("android_system", tables["system_a"], "/mnt/android_system")
+    ensure_dm_mount("android_vendor", tables["vendor_a"], "/mnt/android_vendor")
+
+    # Bind-mount ONLY /vendor/lib64 so /vendor/firmware (Wi-Fi NVRAM) stays intact.
+    os.makedirs("/vendor/lib64", exist_ok=True)
+    if not is_mountpoint("/vendor/lib64"):
+        run(["mount", "--bind", "/mnt/android_vendor/lib64", "/vendor/lib64"])
+        run(["mount", "-o", "remount,ro,bind", "/vendor/lib64"])
+
+    if not os.path.lexists("/system"):
+        os.symlink("/mnt/android_system/system", "/system")
+
+    # Extract com.android.runtime APEX payload once and loop-mount read-only.
+    apex_src = "/mnt/android_system/system/apex/com.android.runtime.apex"
+    apex_mnt = "/apex/com.android.runtime"
+    os.makedirs(os.path.dirname(APEX_IMG), exist_ok=True)
+    os.makedirs(apex_mnt, exist_ok=True)
+    if not os.path.exists(APEX_IMG) and os.path.exists(apex_src):
+        with zipfile.ZipFile(apex_src) as z:
+            with z.open("apex_payload.img") as src, open(APEX_IMG + ".tmp", "wb") as dst:
+                dst.write(src.read())
+        os.replace(APEX_IMG + ".tmp", APEX_IMG)
+
+    if os.path.exists(APEX_IMG) and not is_mountpoint(apex_mnt):
+        run(["mount", "-o", "ro,loop", APEX_IMG, apex_mnt])
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,4 +1,4 @@
-# beryl 功能状态（2026-12-13）
+# beryl 功能状态（2026-12-23）
 
 > 基线：mainline Linux `7.4.0-rc6` + Debian 13 (Trixie) ARM64。
 > 本文件记录**在真机上验证过**的能力；`docs/ROADMAP.md` 是后续计划，
@@ -15,10 +15,11 @@ cpufreq、温度传感器、**SCP 传感器（加速度/陀螺仪/磁力计/指�
 都工作；`mediatek-drm` KMS **route 2（DSC，60 Hz）**
 已经点亮，Orbital 跑在 `mediatekdrmfb` 上。
 
-**还不是一台完整的手机**：没有 GPU、蓝牙、音频、摄像头、GNSS、
-红外和蜂窝；90/120 Hz 暂缓（无 GPU，纯 CPU 渲染收益很小）。背光/亮度
-通过 DCS `0x51/0x53`，关屏用 DCS `0x28/0x10`；LK handover + `simpledrm`
-仍是回退路径。
+**还不是一台完整的手机**：蓝牙、音频、摄像头、GNSS、红外和蜂窝尚未打通；
+**GPU（PowerVR BXM-8-256）已通过 DDK 25.1 + `libhybris` + 标准 Linux Vulkan 1.3 ICD + Mesa Zink 打通**，
+OpenGL 4.6 / OpenGL ES 3.2 / Vulkan 1.3.303 与 **Denial Mobile（Wayland 手机桌面，60 FPS 零拷贝直出）**
+均已在真机验证。90/120 Hz 暂缓；背光/亮度通过 DCS `0x51/0x53`，关屏用 DCS `0x28/0x10`；
+LK handover + `simpledrm` 仍是回退路径。
 
 ## 2. 已验证可用
 
@@ -46,6 +47,8 @@ cpufreq、温度传感器、**SCP 传感器（加速度/陀螺仪/磁力计/指�
 | 传感器（加速度/陀螺/磁力/罗盘/光感） | ✅ | `beryl_scp_transport` + `beryl_sensorhub` 开机自动加载，attach LK 预载的 RV55 `scp.img`（SMC `0xc2000528/op3` + mbox3 direct IPI），枚举出 27 个传感器：ST `lsm6dsvq` 加速度/陀螺仪、QST `qmc6308` 磁力计（自动下发 `CONFIG_CMD` `boardid1=3` 软铁矩阵）+ 倾斜补偿指南针、SI `sip1328_als` 环境光；sysfs 读数、IIO triggered buffer、`iio-sensor-proxy`（Accel/ALS/Compass）均冷启动实测通过；内置 `beryl-sensors` 20 Hz 终端水平仪/指南针 HUD |
 | SD / TF 卡槽 | ✅ | `mmc@11240000`（主线 `mediatek,mt8183-mmc`）+ `mt6369_sdcard.ko`（PMIF 驱动 MT6369 `VMCH` 3.3 V / `VMC` 3.3 V↔1.8 V）+ 192 MHz `msdcpll_d2` 时钟桩 + GPIO14 CD；实测 58.2 GiB SDXC 以 UHS-I SDR104（192 MHz，4-bit，1.8 V）识别，128 MiB 连续读取与挂载零错误 |
 | TTY 登录屏 / 软键盘 | ✅ | `beryl-update-issue` 手搓 FastFetch 风格 `/run/issue.d/50-beryl.issue`（NM dispatcher 在 IP 变化时自动 `agetty --reload` 原地刷新）；`buffyboard` 3.6.0（`CONFIG_INPUT_UINPUT=y`，开机默认展开，`fbdev_force_refresh=false`）+ `beryl-osk-trigger`（音量+切换、双指上滑呼出/下滑收起、`clear` 后 60 ms 自动重绘） |
+| GPU (PowerVR BXM-8-256) | ✅ | DDK 25.1 `pvrsrvkm_mt6855.ko`（GPUEB IPI 动态 `ipi_magic` 上电，`rgx.fw.35.3.408.101` 冷启动自动加载）+ `libhybris`（含 Android 16 Bionic `__ctype_get_mb_cur_max` 与 ARM64 TLSDESC 修复）+ `beryl-android-blobs.service`（只读挂载 UFS `super` 的 `system_a`/`vendor_a`）；原生 OpenGL ES 3.2（`beryl-gears` 354 FPS）与 Vulkan 1.3.303（`beryl-vulkan-info`）均已冷启动实测通过；标准 Linux Vulkan ICD（`libvulkan_beryl_pvr.so`）+ Mesa 25.0 Zink 实测输出 **OpenGL 4.6 Core / OpenGL ES 3.2 / EGL 1.5 / GBM** |
+| Wayland 手机桌面 (Denial Mobile) | 🚧 | Debian 13 ARM64 官方包 `denial 0.7.7-1` + `libvulkan_beryl_pvr.so`（CMA 连续内存直出）+ `libberyl_kms_gbm.so` 已在 `mediatek-drm` 上以 PowerVR 硬件加速 60 FPS（单帧 2–3 ms）点亮，240 Hz 触控、`foot` 终端与 `iio-sensor-proxy` 自动旋转可用；待修：`mediatek-drm` DSC 的 DRM DPMS 开关会花屏、`denial-settings` 需要独立 Wayland Vulkan WSI、下拉控制中心液态玻璃背景块透明 |
 | 横屏 / 自动旋转 | 🚧 | 横屏布局已在真机验证（整场景旋转 90°，一屏完整，无滚动）；加速度计 IIO 与 `iio-sensor-proxy` 已就绪，Orbital 侧自动旋转与 `mount-matrix` 轴向校准待接 |
 
 ## 3. 部分可用 / 有前提
@@ -110,7 +113,7 @@ PPS 通过 mainline `drm_dsc_pps_payload_pack()` 生成，与 vendor 89 字节
 | --- | --- | --- |
 | KMS/DRM 面板 | ✅ | Route 2 DSC 已工作：OVL0→DSC0→DSI0，60 Hz，DSC 1.1/8bpp/2 slices，`mediatekdrmfb`；整屏白/控制台/Orbital 已真机拍照验证。DPMS 未完成 |
 | 90/120 Hz | ⏸ 暂缓 | DSC 链路、encoder、PPS 已就绪；无 GPU（纯 CPU 渲染）收益很小；DDIC 需要 FFC 命令表（`0x60`/`0xF2`/`0xB2`/`0xB3`），且高刷 trim 状态必须冷断电才能清掉 |
-| GPU (PowerVR BXM-8-256) | ⛔ | BVNC `35.3.408.101`（Volcanic）；Mesa `MR !46720` 已合入 `bxm-8-256.h`，`drm-misc-next` 刚开始 multi-arch 准备，但上游 `drm/imagination` 尚无 Volcanic KM 与公开固件（已在 `imagination/linux-firmware` 提交请求 issue 跟踪）。OTA 里的 `rgx.fw` 是闭源 DDK 25.1 格式，FWIF ABI 不兼容 |
+| GPU (PowerVR BXM-8-256) | ✅ | 已通过 out-of-tree DDK 25.1（`pvrsrvkm_mt6855.ko`）+ `libhybris` + `libvulkan_beryl_pvr.so` + Mesa Zink 打通 Vulkan 1.3.303 / OpenGL 4.6 / GLES 3.2 与 60 FPS Wayland KMS 零拷贝直出；上游开源 `drm/imagination` + Mesa `pvr` Volcanic 支持仍待上游合入（长期替代方案） |
 | 蓝牙 | ❌ | `btif_drv` 已有，缺 HCI（`stpbt`/`hci_mtk`）+ BT 固件 |
 | 音频（扬声器/听筒/耳机/麦克风） | ❌ | 缺 ASoC machine/codec、MT6369 accdet |
 | 传感器（加速度/陀螺/磁力/光感/罗盘） | ✅ | 已通过 `beryl_scp_transport` + `beryl_sensorhub` 接入标准 IIO 并冷启动验证；详见 §2 与 `docs/SENSOR_SCP_ASSESSMENT.md`（接近/计步与 `mount-matrix` 精调待补） |

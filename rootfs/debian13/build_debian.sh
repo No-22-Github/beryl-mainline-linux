@@ -100,6 +100,7 @@ docker run --rm --platform linux/arm64 \
     -v "$OUT/docker-cli":/docker-cli:ro \
     -v "$OUT/buffyboard":/buffyboard:ro \
     -v "$OUT/tools-arm64":/tools-arm64:ro \
+    -v "$OUT/hybris":/hybris:ro \
     -v "$KDIR_VOL":/kern:ro \
     -e "SSH_PUBKEY=$SSH_PUBKEY" \
     -e "KSIZE=$KSIZE" \
@@ -124,7 +125,8 @@ fi
 chmod 755 /tmp/rootfs/usr/local/sbin/beryl-resize \
     /tmp/rootfs/usr/local/sbin/beryl-screen /tmp/rootfs/usr/local/sbin/beryl-usb-gadget \
     /tmp/rootfs/usr/local/sbin/beryl-display-reset /tmp/rootfs/usr/local/sbin/beryl-update-issue \
-    /tmp/rootfs/usr/local/sbin/beryl-osk
+    /tmp/rootfs/usr/local/sbin/beryl-osk /tmp/rootfs/usr/local/sbin/beryl-mount-android-blobs \
+    /tmp/rootfs/usr/local/bin/beryl-denial
 chown root:root /tmp/rootfs/etc/NetworkManager/dispatcher.d/90-beryl-issue
 chmod 755 /tmp/rootfs/etc/NetworkManager/dispatcher.d/90-beryl-issue
 chmod 600 /tmp/rootfs/etc/NetworkManager/system-connections/*.nmconnection 2>/dev/null || true
@@ -135,8 +137,17 @@ install -m755 /docker-cli/docker /tmp/rootfs/usr/bin/docker
 # Buffyboard TTY on-screen keyboard + volume/gesture trigger daemon.
 install -m755 /buffyboard/buffyboard /tmp/rootfs/usr/local/bin/buffyboard
 install -m755 /buffyboard/beryl-osk-trigger /tmp/rootfs/usr/local/sbin/beryl-osk-trigger
-# Real-time sensor HUD (bubble level + compass + IMU/ALS).
+# Real-time sensor HUD (bubble level + compass + IMU/ALS) and GPU tools.
 install -m755 /tools-arm64/beryl-sensors /tmp/rootfs/usr/local/bin/beryl-sensors
+if [ -f /hybris/hybris-arm64.tar.gz ]; then
+    tar -C /tmp/rootfs -xzf /hybris/hybris-arm64.tar.gz
+fi
+for so in libvulkan_beryl_pvr.so libberyl_kms_gbm.so; do
+    [ -f "/hybris/$so" ] && install -m755 "/hybris/$so" "/tmp/rootfs/opt/hybris/lib/$so"
+done
+for t in beryl-gears beryl-vulkan-info; do
+    [ -f "/tools-arm64/$t" ] && install -m755 "/tools-arm64/$t" "/tmp/rootfs/usr/local/bin/$t"
+done
 
 # Docker leaves /.dockerenv in the exported filesystem.  systemd would then
 # detect the phone as a "docker" container: it generates console-getty (which
@@ -149,6 +160,12 @@ cp -a /firmware/vendor/. /tmp/rootfs/vendor/firmware/ 2>/dev/null || true
 cp -f /firmware/WIFI_NVRAM.bin /tmp/rootfs/vendor/firmware/WIFI_NVRAM.bin
 if [ -f /firmware/WIFI_CUSTOM.bin ]; then
     cp -f /firmware/WIFI_CUSTOM.bin /tmp/rootfs/vendor/firmware/
+fi
+if [ -f /firmware/powervr/rgx.fw ]; then
+    mkdir -p /tmp/rootfs/lib/firmware
+    cp -f /firmware/powervr/rgx.fw /firmware/powervr/rgx.sh /tmp/rootfs/lib/firmware/
+    ln -sf rgx.fw /tmp/rootfs/lib/firmware/rgx.fw.35.3.408.101
+    ln -sf rgx.sh /tmp/rootfs/lib/firmware/rgx.sh.35.3.408.101
 fi
 
 echo "--- out-of-tree modules -> /lib/modules/<vermagic>/extra"
@@ -167,6 +184,7 @@ SYSTEMD_OFFLINE=1 chroot /tmp/rootfs /bin/systemctl enable \
     NetworkManager.service ssh.service docker.service containerd.service \
     systemd-timesyncd.service beryl-usb-gadget.service beryl-hwclock.service \
     beryl-resize.service beryl-udhcpd.service beryl-issue.service \
+    beryl-android-blobs.service \
     buffyboard.service beryl-osk-trigger.service >/dev/null
 SYSTEMD_OFFLINE=1 chroot /tmp/rootfs /bin/systemctl set-default multi-user.target >/dev/null
 # console-getty and getty@tty1 share the same VT; keep only the tty1 getty.
