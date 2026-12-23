@@ -1,0 +1,10 @@
+--- a/hybris/common/hooks.c
++++ b/hybris/common/hooks.c
+@@ -2976,6 +2976,7 @@
+     HOOK_DIRECT(getpwuid_r),
+     HOOK_DIRECT(getgrgid),
+     HOOK_DIRECT(getenv),
++    HOOK_DIRECT_NO_DEBUG(__ctype_get_mb_cur_max),
+     HOOK_DIRECT_NO_DEBUG(printf),
+     HOOK_DIRECT(vprintf),
+     HOOK_DIRECT_NO_DEBUG(malloc),

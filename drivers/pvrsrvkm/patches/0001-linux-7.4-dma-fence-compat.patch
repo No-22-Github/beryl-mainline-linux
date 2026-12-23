@@ -1,0 +1,131 @@
+--- a/services/server/env/linux/pvr_counting_timeline.c
++++ b/services/server/env/linux/pvr_counting_timeline.c
+@@ -121,8 +121,7 @@
+ 				  value, timeline->current_value);
+ 		list_for_each_entry(obj, &timeline->active_fences,
+ 				    active_list_entry) {
+-			obj->fence->ops->fence_value_str(obj->fence,
+-							 value, sizeof(value));
++			snprintf(value, sizeof(value), "%llu", (u64)obj->fence->seqno);
+ 			PVR_DUMPDEBUG_LOG(pfnDumpDebugPrintf, pvDumpDebugFile,
+ 					  " @%s: val=%llu", value, obj->value);
+ 		}
+@@ -258,7 +257,7 @@
+ 	spin_unlock_irqrestore(&timeline->active_fences_lock, flags);
+ 
+ 	/* Counting fences can be signalled any time after creation */
+-	dma_fence_enable_sw_signaling(sw_fence);
++	dma_fence_enable_signaling(sw_fence);
+ 
+ 	return sw_fence;
+ 
+--- a/services/server/env/linux/pvr_sw_fence.c
++++ b/services/server/env/linux/pvr_sw_fence.c
+@@ -143,8 +143,6 @@
+ static const struct dma_fence_ops pvr_sw_fence_ops = {
+ 	.get_driver_name = pvr_sw_fence_get_driver_name,
+ 	.get_timeline_name = pvr_sw_fence_get_timeline_name,
+-	.fence_value_str = pvr_sw_fence_value_str,
+-	.timeline_value_str = pvr_sw_fence_timeline_value_str,
+ 	.enable_signaling = pvr_sw_fence_enable_signaling,
+ 	.wait = dma_fence_default_wait,
+ 	.release = pvr_sw_fence_release,
+--- a/services/server/env/linux/pvr_export_fence.c
++++ b/services/server/env/linux/pvr_export_fence.c
+@@ -354,8 +354,6 @@
+ static const struct dma_fence_ops pvr_exp_fence_ops = {
+ 	.get_driver_name = pvr_exp_fence_get_driver_name,
+ 	.get_timeline_name = pvr_exp_fence_get_timeline_name,
+-	.fence_value_str = pvr_exp_fence_value_str,
+-	.timeline_value_str = pvr_exp_fence_timeline_value_str,
+ 	.enable_signaling = pvr_exp_fence_enable_signaling,
+ 	.wait = dma_fence_default_wait,
+ 	.release = pvr_exp_fence_release,
+--- a/services/server/env/linux/pvr_fence.c
++++ b/services/server/env/linux/pvr_fence.c
+@@ -133,8 +133,7 @@
+ 		const char *timeline_value_str = "unknown timeline value";
+ 		const char *fence_value_str = "unknown fence value";
+ 
+-		pvr_fence->base.ops->fence_value_str(&pvr_fence->base, value,
+-						     sizeof(value));
++		snprintf(value, sizeof(value), "%llu", (u64)pvr_fence->base.seqno);
+ 		PVR_DUMPDEBUG_LOG(pfnDumpDebugPrintf, pvDumpDebugFile,
+ 				  " @%s", value);
+ 
+@@ -178,11 +177,7 @@
+ 			continue;
+ 		}
+ 
+-		if (fence->ops->timeline_value_str) {
+-			fence->ops->timeline_value_str(fence, value,
+-						       sizeof(value));
+-			timeline_value_str = value;
+-		}
++		/* timeline_value_str removed in Linux 7.x */
+ 
+ 		PVR_DUMPDEBUG_LOG(pfnDumpDebugPrintf, pvDumpDebugFile,
+ 				  " | %s: %s (driver: %s)",
+@@ -190,11 +185,8 @@
+ 				  timeline_value_str,
+ 				  fence->ops->get_driver_name(fence));
+ 
+-		if (fence->ops->fence_value_str) {
+-			fence->ops->fence_value_str(fence, value,
+-						    sizeof(value));
+-			fence_value_str = value;
+-		}
++		snprintf(value, sizeof(value), "%llu", (u64)fence->seqno);
++		fence_value_str = value;
+ 
+ 		PVR_DUMPDEBUG_LOG(pfnDumpDebugPrintf, pvDumpDebugFile,
+ 				  " |  @%s (foreign)", fence_value_str);
+@@ -711,8 +703,6 @@
+ static const struct dma_fence_ops pvr_fence_ops = {
+ 	.get_driver_name = pvr_fence_get_driver_name,
+ 	.get_timeline_name = pvr_fence_get_timeline_name,
+-	.fence_value_str = pvr_fence_fence_value_str,
+-	.timeline_value_str = pvr_fence_timeline_value_str,
+ 	.enable_signaling = pvr_fence_enable_signaling,
+ 	.signaled = pvr_fence_is_signaled,
+ 	.wait = dma_fence_default_wait,
+@@ -893,8 +883,6 @@
+ static const struct dma_fence_ops pvr_fence_foreign_ops = {
+ 	.get_driver_name = pvr_fence_foreign_get_driver_name,
+ 	.get_timeline_name = pvr_fence_foreign_get_timeline_name,
+-	.fence_value_str = pvr_fence_foreign_fence_value_str,
+-	.timeline_value_str = pvr_fence_foreign_timeline_value_str,
+ 	.enable_signaling = pvr_fence_foreign_enable_signaling,
+ 	.wait = pvr_fence_foreign_wait,
+ 	.release = pvr_fence_foreign_release,
+--- a/services/server/env/linux/pvr_sync_file.c
++++ b/services/server/env/linux/pvr_sync_file.c
+@@ -266,7 +266,7 @@
+ 	}
+ 
+ 	/* pvr fences can be signalled any time after creation */
+-	dma_fence_enable_sw_signaling(&pvr_fence->base);
++	dma_fence_enable_signaling(&pvr_fence->base);
+ 
+ 	fd_install(fence_fd, sync_file->file);
+ 
+@@ -1283,7 +1283,7 @@
+ 	bool signaled = dma_fence_is_signaled(fence);
+ 	char time[16] = { '\0' };
+ 
+-	fence_ops->timeline_value_str(fence, time, sizeof(time));
++	snprintf(time, sizeof(time), "%llu", (u64)fence->seqno);
+ 
+ 	PVR_DUMPDEBUG_LOG(dump_debug_printf,
+ 					  dump_debug_file,
+--- a/services/server/env/linux/pmr_os.c
++++ b/services/server/env/linux/pmr_os.c
+@@ -349,7 +349,7 @@
+ 
+ 			vmf = vmf_insert_mixed(ps_vma,
+ 									ps_vma->vm_start + uiOffset,
+-									sPFN);
++									pfn_t_to_pfn(sPFN));
+ 			if (vmf & VM_FAULT_ERROR)
+ 			{
+ 				iStatus = vm_fault_to_errno(vmf, 0);

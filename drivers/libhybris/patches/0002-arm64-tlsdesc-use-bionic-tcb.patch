@@ -1,0 +1,66 @@
+--- a/hybris/common/q/tlsdesc_resolver.S
++++ b/hybris/common/q/tlsdesc_resolver.S
+@@ -40,50 +40,9 @@
+ END(tlsdesc_resolver_static)
+ 
+ ENTRY_PRIVATE(tlsdesc_resolver_dynamic)
+-  stp x19, x20, [sp, #-32]!
+-  .cfi_def_cfa_offset 32
+-  .cfi_rel_offset x19, 0
+-  .cfi_rel_offset x20, 8
+-  stp x21, x22, [sp, #16]
+-  .cfi_rel_offset x21, 16
+-  .cfi_rel_offset x22, 24
+-
+-  mrs x19, tpidr_el0            // __get_tls()
+-  ldr x20, [x19, #(TLS_SLOT_DTV * 8)]
+-  ldr x21, [x20]                // TlsDtv::generation
+-
+   ldr x0, [x0, #8]              // TlsDynamicResolverArg*
+-  ldr x22, [x0]                 // TlsDynamicResolverArg::generation
+-
+-  cmp x21, x22
+-  b.lo .fallback
+-
+-  ldr x21, [x0, #8]             // TlsIndex::module_id
+-  ldr x22, [x0, #16]            // TlsIndex::offset
+-  ldr x21, [x20, x21, lsl #3]   // TlsDtv::modules[module_id]
+-  cbz x21, .fallback
+-  add x0, x21, x22
+-  sub x0, x0, x19
+-
+-  ldp x21, x22, [sp, #16]
+-  .cfi_remember_state
+-  .cfi_restore x21
+-  .cfi_restore x22
+-  ldp x19, x20, [sp], #32
+-  .cfi_adjust_cfa_offset -32
+-  .cfi_restore x19
+-  .cfi_restore x20
+-  ret
+-
+-.fallback:
+-  .cfi_restore_state
+-  ldp x21, x22, [sp, #16]
+-  .cfi_restore x21
+-  .cfi_restore x22
+-  ldp x19, x20, [sp], #32
+-  .cfi_adjust_cfa_offset -32
+-  .cfi_restore x19
+-  .cfi_restore x20
++  // Always use slow path (__tls_get_addr -> __get_bionic_tcb()) because
++  // glibc occupies [tpidr_el0 + 0] with its own DTV.
+   b tlsdesc_resolver_dynamic_slow_path
+ END(tlsdesc_resolver_dynamic)
+ 
+--- a/hybris/common/q/linker.cpp
++++ b/hybris/common/q/linker.cpp
+@@ -3252,7 +3252,7 @@
+             CHECK(lsi->get_tls() != nullptr); // We rejected a missing TLS segment above.
+             size_t module_id = lsi->get_tls()->module_id;
+             const TlsModule& mod = get_tls_module(module_id);
+-            if (mod.static_offset != SIZE_MAX) {
++            if (false && mod.static_offset != SIZE_MAX) {
+               desc->func = tlsdesc_resolver_static;
+               desc->arg = mod.static_offset - tls_tp_base + sym_addr + addend;
+               TRACE_TYPE(RELO, "RELO TLSDESC %16p <- static (0x%zx - 0x%zx + 0x%zx + 0x%zx) %s\n",
