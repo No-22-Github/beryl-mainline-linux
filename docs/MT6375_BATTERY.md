@@ -14,6 +14,38 @@ It provides:
 | `/sys/class/power_supply/battery` | `status`, `capacity`, `voltage_now`, `current_now`, `temp`, `online`, `present`, `health`, `technology` |
 | `/sys/devices/platform/mt6375-battery/charge_enable` | switch-style charge control: `0` = stop charging, `1` = resume |
 
+## Charging status (patch 0044)
+
+On kernel #107 the reported status alternated between `Charging` and `Full`
+as the IBAT ADC crossed 20 mA while VBAT stayed at 4361 mV and both
+`online` and `charge_enable` stayed at 1. A single ADC step is 2.5 mA.
+Below 4250 mV the same threshold selected `Not charging` instead of `Full`.
+
+Patch 0044 keeps the existing external-power check (VBUS above 4000 mV).
+With external power present, it reads `F_IC_STAT` (PMU slave 0x34,
+offset 0x34, bits 3:0) and `CHG_EN` under the shared lock, following the
+[beryl vendor charger state mapping](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/beryl-u-oss/drivers/power/supply/mt6375-charger.c#L817-L866).
+
+| Hardware state | Battery status |
+| --- | --- |
+| External power absent or OTG (15) | Discharging |
+| 0–6, including EOC and background charging | Charging if enabled, otherwise Not charging |
+| DONE (7) | Full |
+| FAULT (8) | Not charging |
+| Reserved state or failed status/enable read | Unknown |
+
+This change only affects reporting. It leaves charging limits, termination,
+the charge switch, OTG controls and the voltage-based capacity estimate alone.
+A displayed capacity of 100% can therefore coexist with `Charging`.
+For a read-only check after boot, compare `status`, `online`, `current_now`,
+`voltage_now` and `charge_enable` at intervals longer than the one-second
+ADC cache. Verify both VBUS removal and reconnection. On 2026-12-26, kernel #108 booted on beryl and the boot image readback matched.
+Across 120 samples at 1.1 s intervals, all 113 online readings reported
+Charging (including 5 and 17 mA). All seven offline readings reported
+Discharging during the cable test. Reconnection restored Charging. A real
+DONE or FAULT transition was not observed. Those mappings were tested with
+simulated register reads.
+
 ## Shared 0x34 arbitration (patch 0040)
 
 The Type-C TCPC driver (`tcpci_mt6375.c`, bound at `0x4e`) also touches the
@@ -133,7 +165,7 @@ Measured on hardware: `4360 mV / ~30 mA / 23 °C`, `CHG_EN` toggling dropped
 Edit the source inside the patch series (not the Docker volume), then:
 
 ```bash
-scripts/prepare_kernel_tree.sh   # re-applies 0001–0039 as local commits
+scripts/prepare_kernel_tree.sh   # re-applies the current patch series as local commits
 scripts/build_kernel.sh          # -> prebuilt/boot-mainline.img
 fastboot flash boot_a prebuilt/boot-mainline.img
 ```

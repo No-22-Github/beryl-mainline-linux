@@ -78,6 +78,7 @@ static PFN_vkGetDeviceProcAddr g_real_GetDeviceProcAddr = NULL;
 static PFN_vkEnumerateDeviceExtensionProperties g_real_EnumDevExtProps = NULL;
 static PFN_vkCreateDevice g_real_CreateDevice = NULL;
 static PFN_vkGetPhysicalDeviceFormatProperties2 g_real_GetPhysDevFmtProps2 = NULL;
+static PFN_vkGetPhysicalDeviceProperties2 g_real_GetPhysDevProps2 = NULL;
 static PFN_vkGetPhysicalDeviceImageFormatProperties2 g_real_GetPhysDevImgFmtProps2 = NULL;
 static PFN_vkGetPhysicalDeviceExternalBufferProperties g_real_GetPhysDevExtBufProps = NULL;
 static PFN_vkCreateImage g_real_CreateImage = NULL;
@@ -267,6 +268,27 @@ hook_CreateDevice(VkPhysicalDevice physicalDevice,
 	return res;
 }
 
+/* --- Physical device properties: pair card0 (226:0) as primary DRM node --- */
+
+static VKAPI_ATTR void VKAPI_CALL
+hook_GetPhysDevProps2(VkPhysicalDevice physicalDevice,
+		      VkPhysicalDeviceProperties2 *pProperties)
+{
+	g_real_GetPhysDevProps2(physicalDevice, pProperties);
+	if (!pProperties)
+		return;
+	for (VkBaseOutStructure *n = (VkBaseOutStructure *)pProperties->pNext; n; n = n->pNext) {
+		if (n->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT) {
+			VkPhysicalDeviceDrmPropertiesEXT *drm = (VkPhysicalDeviceDrmPropertiesEXT *)n;
+			if (!drm->hasPrimary) {
+				drm->hasPrimary = VK_TRUE;
+				drm->primaryMajor = 226;
+				drm->primaryMinor = 0;
+			}
+		}
+	}
+}
+
 /* --- Format properties: report DRM_FORMAT_MOD_LINEAR (0) --- */
 
 static VKAPI_ATTR void VKAPI_CALL
@@ -291,6 +313,13 @@ hook_GetPhysDevFmtProps2(VkPhysicalDevice physicalDevice, VkFormat format,
 	pnext_relink(prev1, (VkBaseOutStructure *)list1);
 
 	VkFormatFeatureFlags lin = pFormatProperties->formatProperties.linearTilingFeatures;
+	VkFormatFeatureFlags opt = pFormatProperties->formatProperties.optimalTilingFeatures;
+	if (lin & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)
+		lin |= opt & (VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+			      VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+			      VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+			      VK_FORMAT_FEATURE_BLIT_SRC_BIT |
+			      VK_FORMAT_FEATURE_BLIT_DST_BIT);
 	if (list1) {
 		if (lin != 0) {
 			if (list1->pDrmFormatModifierProperties && list1->drmFormatModifierCount >= 1) {
@@ -351,6 +380,22 @@ hook_GetPhysDevImgFmtProps2(VkPhysicalDevice physicalDevice,
 	}
 
 	VkResult res = g_real_GetPhysDevImgFmtProps2(physicalDevice, &info, pImageFormatProperties);
+	if (res == VK_ERROR_FORMAT_NOT_SUPPORTED && info.tiling == VK_IMAGE_TILING_LINEAR) {
+		VkPhysicalDeviceImageFormatInfo2 retry = info;
+		retry.flags = 0;
+		retry.usage &= (VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+				VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+		if (retry.usage == 0)
+			retry.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+		VkBaseOutStructure **prev_fl = NULL;
+		VkBaseOutStructure *node_fl = pnext_unlink(
+			&retry.pNext, VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, &prev_fl);
+		res = g_real_GetPhysDevImgFmtProps2(physicalDevice, &retry, pImageFormatProperties);
+		pnext_relink(prev_fl, node_fl);
+		if (g_debug)
+			fprintf(stderr, "[beryl_pvr_icd] retry ImgFmtProps2(fmt=%d, flags=0x%x->0, usage=0x%x->0x%x) -> %d\n",
+				info.format, info.flags, info.usage, retry.usage, res);
+	}
 
 	if (efi) {
 		efi->handleType = saved;
@@ -411,6 +456,20 @@ hook_CreateImage(VkDevice device, const VkImageCreateInfo *pCreateInfo,
 
 	if (ci.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT)
 		ci.tiling = VK_IMAGE_TILING_LINEAR;
+	/* The Android HAL ignores the explicit DRM pitch. A sampled linear
+	 * image can otherwise wrap by a pixel per row on odd window widths.
+	 * Only accept the small padding of a single 32-bit RGB plane. */
+	if (node_exp && ci.usage == VK_IMAGE_USAGE_SAMPLED_BIT &&
+	    (ci.format == VK_FORMAT_B8G8R8A8_UNORM || ci.format == VK_FORMAT_R8G8B8A8_UNORM)) {
+		const VkImageDrmFormatModifierExplicitCreateInfoEXT *mod = (const void *)node_exp;
+		if (mod->drmFormatModifier == DRM_FORMAT_MOD_LINEAR &&
+		    mod->drmFormatModifierPlaneCount == 1 && mod->pPlaneLayouts) {
+			VkDeviceSize pitch = mod->pPlaneLayouts[0].rowPitch;
+			if (pitch == ((ci.extent.width + 7u) & ~7u) * 4ULL)
+				ci.extent.width = pitch / 4;
+		}
+	}
+
 
 	VkExternalMemoryImageCreateInfo *emci = NULL;
 	VkExternalMemoryHandleTypeFlags saved = 0;
@@ -424,6 +483,16 @@ hook_CreateImage(VkDevice device, const VkImageCreateInfo *pCreateInfo,
 	}
 
 	VkResult res = g_real_CreateImage(device, &ci, pAllocator, pImage);
+	if (res != VK_SUCCESS &&
+	    ci.tiling == VK_IMAGE_TILING_LINEAR &&
+	    (ci.flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)) {
+		ci.flags &= ~VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+		VkBaseOutStructure **prev_fl = NULL;
+		VkBaseOutStructure *node_fl = pnext_unlink(
+			&ci.pNext, VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, &prev_fl);
+		res = g_real_CreateImage(device, &ci, pAllocator, pImage);
+		pnext_relink(prev_fl, node_fl);
+	}
 
 	if (emci)
 		emci->handleTypes = saved;
@@ -505,7 +574,10 @@ hook_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
 	/* If this is an exportable allocation (not already an import), back it with
 	 * a physically contiguous CMA dumb buffer from /dev/dri/card0 so mediatek-drm
 	 * (which has no IOMMU) can scan it out zero-copy! */
-	if (ex && !im && (ex->handleTypes & (VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT |
+	/* Wayland clients export to a GPU sampler, not to the display engine.
+	 * Keep the small DMA32 CMA pool for actual KMS framebuffers. */
+	const char *client = getenv("BERYL_PVR_CLIENT");
+	if (!(client && !strcmp(client, "1")) && ex && !im && (ex->handleTypes & (VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT |
 					     VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT))) {
 		int cma_fd = -1;
 		uint32_t dumb_handle = 0;
@@ -736,6 +808,11 @@ static PFN_vkVoidFunction wrap_instance_func(const char *pName, PFN_vkVoidFuncti
 	if (strcmp(pName, "vkCreateDevice") == 0) {
 		g_real_CreateDevice = (PFN_vkCreateDevice)fn;
 		return (PFN_vkVoidFunction)hook_CreateDevice;
+	}
+	if (strcmp(pName, "vkGetPhysicalDeviceProperties2") == 0 ||
+	    strcmp(pName, "vkGetPhysicalDeviceProperties2KHR") == 0) {
+		g_real_GetPhysDevProps2 = (PFN_vkGetPhysicalDeviceProperties2)fn;
+		return (PFN_vkVoidFunction)hook_GetPhysDevProps2;
 	}
 	if (strcmp(pName, "vkGetPhysicalDeviceFormatProperties2") == 0 ||
 	    strcmp(pName, "vkGetPhysicalDeviceFormatProperties2KHR") == 0) {

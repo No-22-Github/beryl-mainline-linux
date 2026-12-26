@@ -242,7 +242,7 @@ EOF
     # ~10 s at boot.  Permissive keeps the device links but probes
     # immediately; drivers that really need a supplier still return
     # -EPROBE_DEFER themselves.  Remove once clk-mt6855 exists.
-    VENDOR_CMDLINE="bootopt=64S3,32N2,64N2 bootconfig console=tty0 clk_ignore_unused pd_ignore_unused fw_devlink=permissive ignore_loglevel ramoops.mem_address=0x48090000 ramoops.mem_size=0xe0000 ramoops.pmsg_size=0x80000 ramoops.console_size=0x40000"
+    VENDOR_CMDLINE="bootopt=64S3,32N2,64N2 bootconfig console=tty0 clk_ignore_unused pd_ignore_unused fw_devlink=permissive loglevel=3 ramoops.mem_address=0x48090000 ramoops.mem_size=0xe0000 ramoops.pmsg_size=0x80000 ramoops.console_size=0x40000"
     python3 "$ROOT/scripts/mkbootimg.py" \
         --header_version 4 \
         --pagesize 0x00001000 \

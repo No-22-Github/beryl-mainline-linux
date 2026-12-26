@@ -25,7 +25,7 @@
 		#size-cells = <2>;
 		ranges;
 
-		bootargs = "console=tty0 clk_ignore_unused pd_ignore_unused ignore_loglevel ramoops.mem_address=0x48090000 ramoops.mem_size=0xe0000 ramoops.pmsg_size=0x80000 ramoops.console_size=0x40000";
+		bootargs = "console=tty0 clk_ignore_unused pd_ignore_unused loglevel=3 ramoops.mem_address=0x48090000 ramoops.mem_size=0xe0000 ramoops.pmsg_size=0x80000 ramoops.console_size=0x40000";
 
 		/*
 		 * Verified from live /sys/firmware/devicetree/base/chosen/atag,videolfb:

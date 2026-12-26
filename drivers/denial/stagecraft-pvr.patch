@@ -1,0 +1,160 @@
+--- a/compositor/src/bin/deniald/flutter_runtime/renderer/handler/scene_composer.rs
++++ b/compositor/src/bin/deniald/flutter_runtime/renderer/handler/scene_composer.rs
+@@ -51,11 +51,18 @@
+         return None;
+     }
+     let created = (|| -> Result<SceneComposer, Box<dyn Error>> {
+-        let device = smithay::backend::egl::EGLDevice::device_for_display(egl_display)?;
+-        let node = device
+-            .try_get_render_node()?
+-            .ok_or("the raster EGL device has no render node")?;
+-        let path = node.dev_path().ok_or("the render node has no path")?;
++        // Zink on split KMS has no EGL DRM node. Reuse the explicitly
++        // selected render node; Stagecraft matches its dev_t against Vulkan.
++        let path = match std::env::var_os("DENIAL_STAGECRAFT_RENDER_NODE") {
++            Some(path) => std::path::PathBuf::from(path),
++            None => {
++                let device = smithay::backend::egl::EGLDevice::device_for_display(egl_display)?;
++                let node = device
++                    .try_get_render_node()?
++                    .ok_or("the raster EGL device has no render node")?;
++                node.dev_path().ok_or("the render node has no path")?
++            }
++        };
+         let file = std::fs::OpenOptions::new()
+             .read(true)
+             .write(true)
+--- a/compositor/src/bin/deniald/flutter_runtime/system_command.rs
++++ b/compositor/src/bin/deniald/flutter_runtime/system_command.rs
+@@ -74,6 +74,14 @@
+     "SYSTEMD_EXEC_PID",
+     "DENIAL_NO_RT",
+     "DENIAL_NO_VULKAN",
++    "DENIAL_STAGECRAFT_RENDER_NODE",
++    "DENIAL_GRAPHICS_FROST",
++    "DENIAL_NO_BACKDROP_SAMPLES",
++    "VK_INSTANCE_LAYERS",
++    "GALLIUM_DRIVER",
++    "VK_ICD_FILENAMES",
++    "LD_PRELOAD",
++    "NODEVICE_SELECT",
+     "DENIAL_GPU_CACHE_DIR",
+     "DENIAL_INTERNAL_MESA_SHADER_CACHE",
+     "DENIAL_LAUNCH_REQUEST_ID",
+--- a/compositor/stagecraft/src/lib.rs
++++ b/compositor/stagecraft/src/lib.rs
+@@ -2201,6 +2201,10 @@
+     /// Replaces the shell's backdrop sample requests
+     /// (`backdrop_sample.rs`). An empty list stops sampling.
+     pub fn set_backdrop_samples(&self, requests: &[backdrop_sample::BackdropSampleRequest]) {
++        // Avoid the optional compute readback for adaptive ink on PowerVR.
++        if std::env::var_os("DENIAL_NO_BACKDROP_SAMPLES").is_some() {
++            return;
++        }
+         lock(&self.state)
+             .backdrop
+             .set(requests, std::time::Instant::now());
+--- a/compositor/stagecraft/src/material.rs
++++ b/compositor/stagecraft/src/material.rs
+@@ -46,6 +46,13 @@
+     f()
+ }
+ 
++// Use the existing separable GPU passes on drivers that reject a
++// command buffer containing multiple compute frost dispatches.
++fn graphics_frost() -> bool {
++    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ENABLED.get_or_init(|| std::env::var_os("DENIAL_GRAPHICS_FROST").is_some())
++}
++
+ /// Maximum discrete Gaussian radius handled by the LDS compute frost shaders
+ /// (`frost_fused.comp` and `frost_chain.comp`), using a 40x40 packed UNORM LDS
+ /// tile (~9.4 KiB shared memory).
+@@ -60,6 +67,9 @@
+ /// `h3`/`h4`) stage a zero-apron compute downsample into `frost.scratch` first
+ /// to avoid 3x-4x redundant full-resolution apron fetches.
+ pub(super) fn uses_fused_compute(plan: &FrostPlan) -> bool {
++    if graphics_frost() {
++        return false;
++    }
+     #[cfg(test)]
+     if FORCE_GRAPHICS_FALLBACK.with(std::cell::Cell::get) {
+         return false;
+@@ -80,6 +90,9 @@
+ /// Whether `plan` can be produced directly from a covering parent frost via
+ /// `frost_chain.comp`.
+ pub(super) fn uses_chain_compute(plan: &FrostPlan) -> bool {
++    if graphics_frost() {
++        return false;
++    }
+     #[cfg(test)]
+     if FORCE_GRAPHICS_FALLBACK.with(std::cell::Cell::get) {
+         return false;
+--- a/compositor/stagecraft/src/shaders/compose.frag
++++ b/compositor/stagecraft/src/shaders/compose.frag
+@@ -49,7 +49,7 @@
+ #else
+   const float clip =
+       WHEN_FEATURE(FEATURE_CLIP, flags.y > 0u)
+-          ? drawClipsCoverage(DRAW_CLIP_HEAD, v_clip_first, flags.y, v_scene.xy / v_scene.z)
++          ? clipRunCoverage(v_clip_first, flags.y, v_scene.xy / v_scene.z)
+           : 1.0;
+ #endif
+   // No discard: derivatives stay defined for the whole quad, and a
+--- a/compositor/stagecraft/src/shaders/compose.vert
++++ b/compositor/stagecraft/src/shaders/compose.vert
+@@ -24,26 +24,4 @@
+   v_strip = draws[index].strip;
+   v_strip_texel = vec2(draws[index].strip_u, draws[index].strip_v);
+   v_clip_first = draws[index].clip_first;
+-  Clip head = Clip(vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), vec4(0.0), uvec4(0u));
+-  if (draws[index].flags.y > 0u) {
+-    head = clips[draws[index].clip_first];
+-  }
+-  v_clip_m0 = head.m0;
+-  v_clip_m1 = head.m1;
+-  v_clip_m2 = head.m2;
+-  v_clip_rect = head.rect;
+-  v_clip_radii_top = head.radii_top;
+-  v_clip_radii_bottom = head.radii_bottom;
+-  v_clip_path = head.path;
+-#ifdef LAYERED
+-  const uint first = draws[index].layers_first;
+-  for (uint layer = 0u; layer < 3u; ++layer) {
+-    v_layer_uv[layer] = vec2(dot(draws[first + layer].uv_x.xyz, p),
+-                             dot(draws[first + layer].uv_y.xyz, p));
+-    v_layer_limits[layer] = draws[first + layer].limits;
+-    v_layer_coverage[layer] = draws[first + layer].coverage;
+-  }
+-  v_layer_opacity = vec4(draws[first].params.w, draws[first].params.z,
+-                         draws[first + 1u].params.z, draws[first + 2u].params.z);
+-#endif
+ }
+--- a/compositor/stagecraft/src/shaders/draw_varyings.glsl
++++ b/compositor/stagecraft/src/shaders/draw_varyings.glsl
+@@ -19,25 +19,3 @@
+ layout(location = 10) flat DRAW_VARYING vec4 v_strip;
+ layout(location = 11) flat DRAW_VARYING vec2 v_strip_texel;
+ layout(location = 12) flat DRAW_VARYING uint v_clip_first;
+-// The draw's first clip, zeros without one (clip.glsl).
+-layout(location = 13) flat DRAW_VARYING vec4 v_clip_m0;
+-layout(location = 14) flat DRAW_VARYING vec4 v_clip_m1;
+-layout(location = 15) flat DRAW_VARYING vec4 v_clip_m2;
+-layout(location = 16) flat DRAW_VARYING vec4 v_clip_rect;
+-layout(location = 17) flat DRAW_VARYING vec4 v_clip_radii_top;
+-layout(location = 18) flat DRAW_VARYING vec4 v_clip_radii_bottom;
+-layout(location = 19) flat DRAW_VARYING uvec4 v_clip_path;
+-#ifdef LAYERED
+-// A layered client's three further layers, lowest first: their texture
+-// coordinates, limits and coverage, as v_uv, v_limits and v_coverage are
+-// its lowest layer's. Opacities: x the lowest layer's, yzw the further ones'.
+-layout(location = 20) DRAW_VARYING vec2 v_layer_uv[3];
+-layout(location = 23) flat DRAW_VARYING vec4 v_layer_limits[3];
+-layout(location = 26) flat DRAW_VARYING vec4 v_layer_coverage[3];
+-layout(location = 29) flat DRAW_VARYING vec4 v_layer_opacity;
+-#endif
+-
+-// The draw's clips at `scene`: its first from the varyings.
+-#define DRAW_CLIP_HEAD                                                  \
+-  Clip(v_clip_m0, v_clip_m1, v_clip_m2, v_clip_rect, v_clip_radii_top, \
+-       v_clip_radii_bottom, v_clip_path)

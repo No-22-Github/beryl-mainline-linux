@@ -1,0 +1,9 @@
+#!/bin/bash
+set -euo pipefail
+unset LD_PRELOAD GALLIUM_DRIVER
+export NODEVICE_SELECT=1
+export XDG_DATA_DIRS="/opt/beryl-denial/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/beryl_pvr_icd.aarch64.json
+export DENIAL_STAGECRAFT_RENDER_NODE=/dev/dri/renderD128
+export BERYL_PVR_CLIENT=1
+exec /usr/lib/denial-apps/settings.real "$@"

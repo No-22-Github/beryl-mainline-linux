@@ -30,7 +30,7 @@ docker run --rm --platform linux/arm64 \
             -lhybris-common -lpthread \
             -o /work/out/libvulkan_beryl_pvr.so
         gcc -O2 -shared -fPIC -fvisibility=hidden /work/src/beryl_kms_gbm.c \
-            -ldl \
+            -ldl -pthread \
             -o /work/out/libberyl_kms_gbm.so
         ls -lh /work/out/libvulkan_beryl_pvr.so /work/out/libberyl_kms_gbm.so'
 

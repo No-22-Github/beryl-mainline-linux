@@ -64,3 +64,24 @@
                desc->func = tlsdesc_resolver_static;
                desc->arg = mod.static_offset - tls_tp_base + sym_addr + addend;
                TRACE_TYPE(RELO, "RELO TLSDESC %16p <- static (0x%zx - 0x%zx + 0x%zx + 0x%zx) %s\n",
+--- a/hybris/common/q/bionic/libc/bionic/bionic_elf_tls.cpp
++++ b/hybris/common/q/bionic/libc/bionic/bionic_elf_tls.cpp
+@@ -312,13 +312,11 @@
+   if (mod_ptr == nullptr) {
+     const TlsSegment& segment = modules.module_table[module_idx].segment;
+     mod_ptr = __libc_shared_globals()->tls_allocator.memalign(segment.alignment, segment.size);
+-    void* mod_ptr = nullptr;
+-if (posix_memalign(&mod_ptr, segment.alignment, segment.size) != 0) {
+-    // Handle allocation failure
+-    mod_ptr = nullptr;
+-}
+-    if (segment.init_size > 0) {
+-      memcpy(mod_ptr, segment.init_ptr, segment.init_size);
++    if (mod_ptr != nullptr) {
++      memset(mod_ptr, 0, segment.size);
++      if (segment.init_size > 0) {
++        memcpy(mod_ptr, segment.init_ptr, segment.init_size);
++      }
+     }
+     dtv->modules[module_idx] = mod_ptr;
+ 

@@ -1,0 +1,115 @@
+From: beryl-mainline-linux <beryl@local>
+Subject: [PATCH] power: supply: mt6375-beryl: report charger state from IC_STAT
+
+With VBUS present and CHG_EN set, the previous 20 mA test oscillated
+between Charging and Full on a beryl at 4361 mV. Read the charger state
+instead. Follow the IC_STAT mapping in MiCode/Xiaomi_Kernel_OpenSource
+beryl-u-oss drivers/power/supply/mt6375-charger.c (mt6375_get_chg_status).
+Use the existing VBUS test for external power and report Unknown for
+unavailable or reserved states. No charge or OTG settings are changed.
+---
+diff --git a/drivers/power/supply/mt6375_beryl.c b/drivers/power/supply/mt6375_beryl.c
+index 34358f9bd..8761516f6 100644
+--- a/drivers/power/supply/mt6375_beryl.c
++++ b/drivers/power/supply/mt6375_beryl.c
+@@ -30,10 +30,25 @@
+ 
+ #define PMU_DEV_INFO		0x00
+ #define PMU_CHG_TOP1		0x20
++#define PMU_CHG_STAT		0x34
+ #define PMU_ADC_CFG3		0xa6
+ #define PMU_ADC_CH1RPTH		0xaa
+ 
+ #define CHG_TOP1_EN		BIT(0)
++#define CHG_STAT_IC_STAT	GENMASK(3, 0)
++
++enum mt6375_chg_state {
++	MT6375_CHG_SLEEP = 0,
++	MT6375_CHG_VBUS_RDY = 1,
++	MT6375_CHG_TRICKLE = 2,
++	MT6375_CHG_PRE = 3,
++	MT6375_CHG_FAST = 4,
++	MT6375_CHG_EOC = 5,
++	MT6375_CHG_BKGND = 6,
++	MT6375_CHG_DONE = 7,
++	MT6375_CHG_FAULT = 8,
++	MT6375_CHG_OTG = 15,
++};
+ 
+ #define ADC_CH_CHGVIN		1
+ #define ADC_CH_VBAT		4
+@@ -138,6 +153,49 @@ static int mt6375_charge_enabled(struct mt6375_batt *b)
+ 	return !!(v & CHG_TOP1_EN);
+ }
+ 
++/*
++ * Beryl vendor mt6375-charger.c: F_IC_STAT is PMU 0x134[3:0].
++ * EOC and background charging are not DONE. The 2.5 mA ADC steps
++ * can cross a low-current threshold repeatedly during charge taper.
++ */
++static int mt6375_charge_status(struct mt6375_batt *b, bool online)
++{
++	u8 stat, top1;
++	int ret;
++
++	if (!online)
++		return POWER_SUPPLY_STATUS_DISCHARGING;
++
++	/* Serialize the pair against charge_enable and OTG updates. */
++	mt6375_pmu_lock_bus();
++	ret = mt6375_pmu_read_locked(b->adap, PMU_CHG_STAT, &stat, 1);
++	if (!ret)
++		ret = mt6375_pmu_read_locked(b->adap, PMU_CHG_TOP1, &top1, 1);
++	mt6375_pmu_unlock_bus();
++	if (ret)
++		return POWER_SUPPLY_STATUS_UNKNOWN;
++
++	switch (stat & CHG_STAT_IC_STAT) {
++	case MT6375_CHG_SLEEP:
++	case MT6375_CHG_VBUS_RDY:
++	case MT6375_CHG_TRICKLE:
++	case MT6375_CHG_PRE:
++	case MT6375_CHG_FAST:
++	case MT6375_CHG_EOC:
++	case MT6375_CHG_BKGND:
++		return (top1 & CHG_TOP1_EN) ? POWER_SUPPLY_STATUS_CHARGING :
++			POWER_SUPPLY_STATUS_NOT_CHARGING;
++	case MT6375_CHG_DONE:
++		return POWER_SUPPLY_STATUS_FULL;
++	case MT6375_CHG_FAULT:
++		return POWER_SUPPLY_STATUS_NOT_CHARGING;
++	case MT6375_CHG_OTG:
++		return POWER_SUPPLY_STATUS_DISCHARGING;
++	default:
++		return POWER_SUPPLY_STATUS_UNKNOWN;
++	}
++}
++
+ static void mt6375_update(struct mt6375_batt *b)
+ {
+ 	int v;
+@@ -175,22 +233,14 @@ static int mt6375_get_property(struct power_supply *psy,
+ 			       union power_supply_propval *val)
+ {
+ 	struct mt6375_batt *b = power_supply_get_drvdata(psy);
+-	int chg_en, online;
++	bool online;
+ 
+ 	mt6375_update(b);
+ 	online = b->vbus_mv > 4000;
+-	chg_en = mt6375_charge_enabled(b);
+ 
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_STATUS:
+-		if (!online)
+-			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+-		else if (chg_en > 0 && b->ibat_ma > 20)
+-			val->intval = POWER_SUPPLY_STATUS_CHARGING;
+-		else if (b->vbat_mv >= 4250)
+-			val->intval = POWER_SUPPLY_STATUS_FULL;
+-		else
+-			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
++		val->intval = mt6375_charge_status(b, online);
+ 		break;
+ 	case POWER_SUPPLY_PROP_PRESENT:
+ 		val->intval = 1;

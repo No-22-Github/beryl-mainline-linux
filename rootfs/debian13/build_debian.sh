@@ -145,6 +145,22 @@ fi
 for so in libvulkan_beryl_pvr.so libberyl_kms_gbm.so; do
     [ -f "/hybris/$so" ] && install -m755 "/hybris/$so" "/tmp/rootfs/opt/hybris/lib/$so"
 done
+if [ -x /hybris/denial/deniald ]; then
+    dst=/tmp/rootfs/opt/beryl-denial
+    layers="$dst/share/vulkan/implicit_layer.d"
+    install -d "$layers"
+    install -m755 /hybris/denial/deniald "$dst/"
+    install -m755 /hybris/denial/libVkLayer_window_system_integration.so "$layers/"
+    install -m644 /hybris/denial/beryl-wsi.json "$layers/"
+    install -m644 /hybris/denial/*LICENSE "$dst/"
+    apps=/tmp/rootfs/usr/lib/denial-apps
+    if [ -x "$apps/settings" ]; then
+        if [ ! -e "$apps/settings.real" ]; then
+            mv "$apps/settings" "$apps/settings.real"
+        fi
+        install -m755 /overlay-usr/local/bin/beryl-denial-settings "$apps/settings"
+    fi
+fi
 for t in beryl-gears beryl-vulkan-info; do
     [ -f "/tools-arm64/$t" ] && install -m755 "/tools-arm64/$t" "/tmp/rootfs/usr/local/bin/$t"
 done

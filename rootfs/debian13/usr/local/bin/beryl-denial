@@ -12,7 +12,19 @@ export DENIAL_SHELL_PROFILE=mobile
 export XDG_SESSION_TYPE=wayland
 export XDG_CURRENT_DESKTOP=Denial
 
-exec deniald \
+compositor=deniald
+render_args=()
+if [[ -x /opt/beryl-denial/deniald ]]; then
+  compositor=/opt/beryl-denial/deniald
+  export XDG_DATA_DIRS="/opt/beryl-denial/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+  export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/beryl_pvr_icd.aarch64.json
+  export DENIAL_STAGECRAFT_RENDER_NODE=/dev/dri/renderD128
+  export DENIAL_GRAPHICS_FROST=1 DENIAL_NO_BACKDROP_SAMPLES=1
+  export DENIAL_RENDER_AHEAD=1 DENIAL_PLANES=0 DENIAL_NO_PREDECESSOR=1
+  render_args=(--render-device "$DENIAL_STAGECRAFT_RENDER_NODE")
+fi
+
+exec "$compositor" "${render_args[@]}" \
   --device /dev/dri/card0 \
   --flutter-bundle /usr/lib/denial/flutter \
   --wayland \

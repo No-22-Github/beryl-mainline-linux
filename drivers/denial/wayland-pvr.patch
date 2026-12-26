@@ -1,0 +1,170 @@
+diff --git a/wsi/external_memory.cpp b/wsi/external_memory.cpp
+index 68b77f6..2a340c9 100644
+--- a/wsi/external_memory.cpp
++++ b/wsi/external_memory.cpp
+@@ -223,6 +223,38 @@ VkResult external_memory::bind_swapchain_image_memory(const VkImage &image)
+    return device_data.disp.BindImageMemory(m_device, image, m_memories[0], m_offsets[0]);
+ }
+ 
++VkResult external_memory::export_linear_image(VkImage image)
++{
++   auto &disp = layer::device_private_data::get(m_device).disp;
++   VkMemoryRequirements req{};
++   disp.GetImageMemoryRequirements(m_device, image, &req);
++   if (!req.memoryTypeBits)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++   m_num_planes = m_num_memories = 1;
++   VkExportMemoryAllocateInfo ex{};
++   ex.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
++   ex.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++   VkMemoryAllocateInfo ai{};
++   ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
++   ai.pNext = &ex;
++   ai.allocationSize = req.size;
++   ai.memoryTypeIndex = __builtin_ctz(req.memoryTypeBits);
++   TRY_LOG_CALL(disp.AllocateMemory(m_device, &ai, m_allocator.get_original_callbacks(), &m_memories[0]));
++   TRY_LOG_CALL(disp.BindImageMemory(m_device, image, m_memories[0], 0));
++   VkImageSubresource sub{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
++   VkSubresourceLayout layout{};
++   disp.GetImageSubresourceLayout(m_device, image, &sub, &layout);
++   if (!layout.rowPitch || layout.rowPitch > INT32_MAX || layout.offset > UINT32_MAX)
++      return VK_ERROR_FORMAT_NOT_SUPPORTED;
++   m_strides[0] = layout.rowPitch;
++   m_offsets[0] = layout.offset;
++   VkMemoryGetFdInfoKHR fd{};
++   fd.sType = VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR;
++   fd.memory = m_memories[0];
++   fd.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++   return disp.GetMemoryFdKHR(m_device, &fd, &m_buffer_fds[0]);
++}
++
+ VkResult external_memory::import_memory_and_bind_swapchain_image(const VkImage &image)
+ {
+    TRY_LOG_CALL(import_plane_memories());
+diff --git a/wsi/external_memory.hpp b/wsi/external_memory.hpp
+index 9798aa3..5ac163d 100644
+--- a/wsi/external_memory.hpp
++++ b/wsi/external_memory.hpp
+@@ -209,6 +209,9 @@ public:
+     */
+    VkResult bind_swapchain_image_memory(const VkImage &image);
+ 
++   // Allocate one RGB plane and export its actual pitch and DMA-BUF.
++   VkResult export_linear_image(VkImage image);
++
+    /**
+     * @brief Imports the externally allocated memory into the Vulkan framework and binds it to a swapchain image.
+     *
+diff --git a/wsi/swapchain_base.cpp b/wsi/swapchain_base.cpp
+index 72073ba..34c2ed3 100644
+--- a/wsi/swapchain_base.cpp
++++ b/wsi/swapchain_base.cpp
+@@ -610,6 +610,7 @@ VkResult swapchain_base::notify_presentation_engine(const pending_present_reques
+    if (m_page_flip_thread_run)
+    {
+       bool buffer_pool_res = m_pending_buffer_pool.push_back(pending_present);
++      (void)buffer_pool_res;
+       assert(buffer_pool_res);
+       m_page_flip_semaphore.post();
+    }
+diff --git a/wsi/wayland/swapchain.cpp b/wsi/wayland/swapchain.cpp
+index 254fdbd..60e14d8 100644
+--- a/wsi/wayland/swapchain.cpp
++++ b/wsi/wayland/swapchain.cpp
+@@ -40,6 +40,7 @@
+ #include "util/format_modifiers.hpp"
+ #include "util/helpers.hpp"
+ #include "util/log.hpp"
++#include <cstdlib>
+ #include "util/macros.hpp"
+ #include "wl_helpers.hpp"
+ 
+@@ -151,7 +152,8 @@ VkResult swapchain::init_platform(VkDevice device, const VkSwapchainCreateInfoKH
+    }
+ 
+    WSIALLOC_ASSERT_VERSION();
+-   if (wsialloc_new(&m_wsi_allocator) != WSIALLOC_ERROR_NONE)
++   // PowerVR clients export linear images directly. Only scanout needs CMA.
++   if (!std::getenv("BERYL_PVR_CLIENT") && wsialloc_new(&m_wsi_allocator) != WSIALLOC_ERROR_NONE)
+    {
+       WSI_LOG_ERROR("Failed to create wsi allocator.");
+       return VK_ERROR_INITIALIZATION_FAILED;
+@@ -439,8 +441,7 @@ VkResult swapchain::create_wl_buffer(const VkImageCreateInfo &image_create_info,
+    auto fourcc = util::drm::vk_to_drm_format(image_create_info.format);
+    assert(image_create_info.extent.width <= INT32_MAX);
+    assert(image_create_info.extent.height <= INT32_MAX);
+-   if (fourcc == DRM_FORMAT_ARGB8888) fourcc = DRM_FORMAT_XRGB8888;
+-   if (fourcc == DRM_FORMAT_ABGR8888) fourcc = DRM_FORMAT_XBGR8888;
++   // Preserve premultiplied alpha for translucent client windows.
+    image_data->buffer = zwp_linux_buffer_params_v1_create_immed(params, image_create_info.extent.width,
+                                                                 image_create_info.extent.height, fourcc, 0);
+    zwp_linux_buffer_params_v1_destroy(params);
+@@ -462,13 +463,31 @@ VkResult swapchain::allocate_and_bind_swapchain_image(VkImageCreateInfo image_cr
+ 
+    assert(image.data != nullptr);
+    auto image_data = static_cast<wayland_image_data *>(image.data);
+-   TRY_LOG(allocate_image(image_data), "Failed to allocate image");
++   if (m_wsi_allocator)
++   {
++      TRY_LOG(allocate_image(image_data), "Failed to allocate image");
++   }
++   else
++   {
++      TRY_LOG_CALL(image_data->external_mem.export_linear_image(image.image));
++   }
+    image_status_lock.unlock();
+ 
+-   TRY_LOG(create_wl_buffer(image_create_info, image, image_data), "Failed to create wl_buffer");
+-
+-   TRY_LOG(image_data->external_mem.import_memory_and_bind_swapchain_image(image.image),
+-           "Failed to import memory and bind swapchain image");
++   if (m_wsi_allocator)
++   {
++      TRY_LOG_CALL(create_wl_buffer(image_create_info, image, image_data));
++      TRY_LOG_CALL(image_data->external_mem.import_memory_and_bind_swapchain_image(image.image));
++   }
++   else
++   {
++      // Wayland duplicates the fd while marshalling. Save it before any
++      // listener failure can destroy image_data.
++      int fd = image_data->external_mem.get_buffer_fds()[0];
++      VkResult result = create_wl_buffer(image_create_info, image, image_data);
++      close(fd);
++      if (result != VK_SUCCESS)
++         return result;
++   }
+ 
+    /* Initialize presentation fence. */
+    auto present_fence = sync_fd_fence_sync::create(m_device_data);
+@@ -491,7 +510,30 @@ VkResult swapchain::create_swapchain_image(VkImageCreateInfo image_create_info,
+    }
+    image.data = image_data;
+ 
+-   if (m_image_create_info.format == VK_FORMAT_UNDEFINED)
++   if (!m_wsi_allocator)
++   {
++      if (image_create_info.flags & VK_IMAGE_CREATE_PROTECTED_BIT)
++         return VK_ERROR_FEATURE_NOT_PRESENT;
++      switch (image_create_info.format)
++      {
++      case VK_FORMAT_B8G8R8A8_UNORM:
++      case VK_FORMAT_B8G8R8A8_SRGB:
++      case VK_FORMAT_R8G8B8A8_UNORM:
++      case VK_FORMAT_R8G8B8A8_SRGB:
++         break;
++      default:
++         return VK_ERROR_FORMAT_NOT_SUPPORTED;
++      }
++      auto &ext = m_image_creation_parameters.m_external_info;
++      ext.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
++      ext.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
++      ext.pNext = image_create_info.pNext;
++      image_create_info.pNext = &ext;
++      image_create_info.tiling = VK_IMAGE_TILING_LINEAR;
++      m_image_creation_parameters.m_allocated_format.modifier = DRM_FORMAT_MOD_LINEAR;
++      m_image_create_info = image_create_info;
++   }
++   else if (m_image_create_info.format == VK_FORMAT_UNDEFINED)
+    {
+       util::vector<wsialloc_format> importable_formats(
+          util::allocator(m_allocator, VK_SYSTEM_ALLOCATION_SCOPE_COMMAND));

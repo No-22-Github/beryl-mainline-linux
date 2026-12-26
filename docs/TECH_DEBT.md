@@ -114,6 +114,7 @@
 | 🟡 KMS 下 DCS 写走 VM command engine | `kernel/patches/0034` → `mtk_dsi_host_transfer()`：`dsi->enabled` 时写命令走 `mtk_dsi_vm_cmd_write()`，保存/恢复 `DSI_INTEN` | 普通 cmd 路径会 `stop`/`switch_to_cmd_mode`/重启视频流，亮度滑条每写一次都闪；VM 引擎在 VFP 注入命令 | VM 引擎只支持写；读仍走 cmd 路径（debugfs 会短暂停流）；`INTEN` 必须恢复，否则后续 IRQ 等待超时 | 等 mainline DSI 提供标准 video-mode 命令接口后替换 |
 | 🟡 DSC encoder 由 panel 的 `drm_dsc_config` 驱动 | `kernel/patches/0037`（`mtk_dsi` 发布 `dsi->dsc`，推导 PS_WC/PS_SEL/SIZE_CON）、`0038`（panel 用 `drm_dsc_config` + `drm_dsc_pps_payload_pack()`）、`0039`（`mtk_crtc`/`mtk_ddp_comp` 把配置传给 encoder，`mtk_disp_dsc_mt6855.c` 只做寄存器打包） | 面板只接受 DSC 压缩流；mainline 的 DSC 组件只有 MT8195 旁路桩，不能直接复用 | encoder 里仍有 MT6855 固定值（`dsc_cfg=34`、DSC 版本→shadow group、init delay height），但没有面板参数表；90/120 暂缓（无 GPU） | 等 mainline 提供标准 DDP DSC 状态/接口后，换成通用 plumbing |
 | 🔴 不要强制开 DISP/DSI gate | `kernel/patches/wip/0003-...-enable-disp-gates.patch`（仅参考，不应用） | 曾为背光尝试直接开 gate | 会把 LK 的 live DSI 画面打成绿色条纹，甚至硬挂；KMS/DSC 不需要手动开 gate | 保持 DTS/驱动正常上电；不要用于生产 |
+| 🟡 [#108 长时间熄屏复位](BERYL_SCREEN_RESET.md) | Pulsar 的 `PULSAR_OLED_BLACKOUT=1` | 暂时避开持续送帧时的 DCS 休眠 | 保留面板扫描，待机功耗待测 | 查明复位源，硬件熄屏及反复唤醒稳定后移除 |
 | 🟢 软件关屏兜底 | `rootfs/debian13/usr/local/sbin/beryl-screen` | 背光可用后首选 `bl_power`；软件黑屏仍保留 | 不是面板断电 | 保持 |
 | 🟡 横屏由 Orbital 自己旋转场景 | Orbital 仓库 `qml/Main.qml`（`contentItem`）+ `src/main.cpp`（`display/orientation`）+ `beryl-screen orbital landscape` | Qt 6.8 linuxfb 没有 rotation 参数；交换 `contentItem` 尺寸并旋转 90°，Overlay/Popup 随之旋转；横屏侧栏改为场景内自绘面板（标准 Drawer 是 Popup，坐标不能正确映射） | 依赖 Qt Quick 根 item 的尺寸/变换内部行为；窗口 resize 后必须重新应用；布局宽度要用 `sceneWidth`；Popup 位置要经过 `sceneToWindow()` 映射 | Qt linuxfb 原生 rotation、eglfs/KMS（带 plane rotation）或 Wayland 合成器 |
 | 🟡 SCP sensorhub out-of-tree attach 栈 | `drivers/scp_sensor/`（`beryl_scp_transport.ko` + `beryl_sensorhub.ko`）+ `beryl-sensors.conf` | LK 预载并认证签名 RV55 `scp.img`，AP 通过 SMC `0xc2000528/op3` 释放 core0 并走 mbox3 direct IPI + `scp_share` ring 桥接到标准 IIO；跳过 DVFS/clock/regulator/EMI MPU；`qmc6308` 需下发小米私有 `CONFIG_CMD` `boardid1=3`；平台设备无 OF 节点，使用 identity `mount-matrix` 兜底 | 依赖 LK 预载的签名固件和 mbox3 共享通道；未实现 SCP recovery 重载；`mount-matrix` 与 `mag_board_id`（3 非 NFC / 4 NFC）需按板级 SKU 核对 | 主线化 `mtk_scp` RV55 支持与上游 sensorhub/IIO 驱动；在干净 DTS 中补充 `mount-matrix` 与 SKU 识别 |
@@ -138,3 +139,9 @@
 | TCPC/OTG 驱动 | T-PHY 魔数序列、MUSB role 兜底（改为标准 OTG） |
 | syscon-reboot-mode 驱动 | `/dev/mem` 写 TOPRGU |
 | 上游化 WiFi/BT 驱动 | `mtk_wifi_shim`、vendor Kbuild 参数、改名部署 |
+
+### Denial 0.7.7 的 PowerVR 用户态兼容路径
+
+- `drivers/denial/stagecraft-pvr.patch` 显式指定渲染节点以绕过 Zink 缺失的 EGL 节点信息。原合成着色器最高使用 location 19，超出设备 72 分量限制。将首个裁剪区域的读取移入片元阶段。多次计算调度会触发 vkEndCommandBuffer 返回 VK_ERROR_OUT_OF_HOST_MEMORY，启动器改用已有的横纵两遍图形模糊，停用可选的文字背景取样。风险包括文字对比度变化、片元开销和长帧。上游支持设备限制且 DDK 能稳定提交这些计算任务后逐项撤销。
+- `drivers/denial/wayland-pvr.patch` 和 `drivers/libhybris/beryl_pvr_icd.c` 让设置导出线性 DMA-BUF，保留 alpha 与真实行距，给 KMS 留出 CMA。导入时仅对特定 32 位单平面采样格式补齐宽度，可能影响边缘采样。待驱动原生支持 Wayland WSI 和显式行距后，以奇数宽窗口、半透明合成和连续滚动回归替换。
+- `drivers/libhybris/patches/0003-arm64-bind-bionic-tls-resolver-locally.patch` 为 Android 模块使用独立的每线程动态 TLS 和本地解析器，避免误入 glibc TLS。依赖 q 链接器内部结构，升级需复测多线程创建和退出。待 libhybris 原生隔离 Android 与宿主 TLS 后移除。部署范围和复测见 [Denial GPU](DENIAL_GPU.md)。

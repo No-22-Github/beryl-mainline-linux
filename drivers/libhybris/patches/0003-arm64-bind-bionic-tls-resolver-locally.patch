@@ -1,0 +1,112 @@
+--- a/hybris/common/q/tlsdesc_resolver.S
++++ b/hybris/common/q/tlsdesc_resolver.S
+@@ -29,7 +29,7 @@
+ #include <platform/bionic/tls_defines.h>
+ #include <private/bionic_asm.h>
+ 
+-.globl __tls_get_addr
++.hidden beryl_tls_get_addr
+ 
+ // These resolver functions must preserve every register except x0. They set x0
+ // to the offset of the TLS symbol relative to the thread pointer.
+@@ -108,7 +108,7 @@
+   SAVE_VEC_PAIR(q30, q31, 80)
+ 
+   add x0, x0, #8
+-  bl __tls_get_addr
++  bl beryl_tls_get_addr
+   mrs x1, tpidr_el0 // __get_tls()
+   sub x0, x0, x1
+ 
+--- a/hybris/common/q/bionic/libc/bionic/bionic_elf_tls.cpp
++++ b/hybris/common/q/bionic/libc/bionic/bionic_elf_tls.cpp
+@@ -266,17 +266,10 @@
+ 
+   TlsDtv* const dtv = __get_tcb_dtv(tcb);
+ 
+-  const StaticTlsLayout& layout = __libc_shared_globals()->static_tls_layout;
+-  char* static_tls = reinterpret_cast<char*>(tcb) - layout.offset_bionic_tcb();
+-
+-  // Initialize static TLS modules and free unloaded modules.
++  // The host never allocated Android static TLS. All modules are dynamic.
+   for (size_t i = 0; i < dtv->count; ++i) {
+     if (i < modules.module_count) {
+       const TlsModule& mod = modules.module_table[i];
+-      if (mod.static_offset != SIZE_MAX) {
+-        dtv->modules[i] = static_tls + mod.static_offset;
+-        continue;
+-      }
+       if (mod.first_generation != kTlsGenerationNone &&
+           mod.first_generation <= dtv->generation) {
+         continue;
+@@ -288,16 +281,29 @@
+           static_cast<void*>(static_cast<char*>(dtls_begin) + allocator.get_chunk_size(dtls_begin));
+       modules.on_destruction_cb(dtls_begin, dtls_end);
+     }
+-    //allocator.free(dtv->modules[i]);
++    if (dtv->modules[i]) allocator.free(dtv->modules[i]);
+     dtv->modules[i] = nullptr;
+   }
+ 
+   dtv->generation = atomic_load(&modules.generation);
++}
++
++// TP points to glibc's TCB. Never read or overwrite its DTV using
++// Bionic module IDs. Each host thread starts with a private empty DTV.
++static bionic_tcb* host_bionic_tcb() {
++  struct State {
++    bionic_tcb tcb{};
++    TlsDtv empty{};
++    State() { __set_tcb_dtv(&tcb, &empty); }
++    ~State() { __free_dynamic_tls(&tcb); }
++  };
++  static thread_local State state;
++  return &state.tcb;
+ }
+ 
+ __attribute__((noinline)) static void* tls_get_addr_slow_path(const TlsIndex* ti) {
+   TlsModules& modules = __libc_shared_globals()->tls_modules;
+-  bionic_tcb* tcb = __get_bionic_tcb();
++  bionic_tcb* tcb = host_bionic_tcb();
+ 
+   // Block signals and lock TlsModules. We may need the allocator, so take
+   // a write lock.
+@@ -339,8 +345,8 @@
+ // On most targets, this accessor function is __tls_get_addr and
+ // TLS_GET_ADDR_CCONV is unset. 32-bit x86 uses ___tls_get_addr instead and a
+ // regparm() calling convention.
+-extern "C" void* TLS_GET_ADDR(const TlsIndex* ti) TLS_GET_ADDR_CCONV {
+-  TlsDtv* dtv = __get_tcb_dtv(__get_bionic_tcb());
++extern "C" void* beryl_tls_get_addr(const TlsIndex* ti) TLS_GET_ADDR_CCONV {
++  TlsDtv* dtv = __get_tcb_dtv(host_bionic_tcb());
+ 
+   // TODO: See if we can use a relaxed memory ordering here instead.
+   size_t generation = atomic_load(&__libc_tls_generation_copy);
+@@ -375,11 +381,6 @@
+ 
+   // First free everything in the current DTV.
+   for (size_t i = 0; i < dtv->count; ++i) {
+-    if (i < modules.module_count && modules.module_table[i].static_offset != SIZE_MAX) {
+-      // This module's TLS memory is allocated statically, so don't free it here.
+-      continue;
+-    }
+-
+     if (modules.on_destruction_cb != nullptr) {
+       void* dtls_begin = dtv->modules[i];
+       void* dtls_end =
+@@ -387,13 +388,13 @@
+       modules.on_destruction_cb(dtls_begin, dtls_end);
+     }
+ 
+-    //allocator.free(dtv->modules[i]);
++    if (dtv->modules[i]) allocator.free(dtv->modules[i]);
+   }
+ 
+   // Now free the thread's list of DTVs.
+   while (dtv->generation != kTlsGenerationNone) {
+     TlsDtv* next = dtv->next;
+-    //allocator.free(dtv);
++    allocator.free(dtv);
+     dtv = next;
+   }
+ 
