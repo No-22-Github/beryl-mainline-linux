@@ -8,7 +8,7 @@
 
 ## 1. 一句话结论
 
-这台机器现在可以当一台**无 Android、纯主线内核的 Debian 小主机**使用：
+这台机器现在可以当一台**原生启动的 Debian 小主机**（内核含板级补丁，GPU 加速依赖 Android 库）使用：
 systemd、USB SSH、Wi-Fi STA、Docker、RTC/看门狗/zram/NTP、触摸、按键、
 cpufreq、温度传感器、**SCP 传感器（加速度/陀螺仪/磁力计/指南针/环境光）**、
 **microSD/TF 卡槽（UHS-I SDR104）**、**TTY 软键盘（Buffyboard）与登录屏**
@@ -130,10 +130,12 @@ PPS 通过 mainline `drm_dsc_pps_payload_pack()` 生成，与 vendor 89 字节
 
 ### 5.1 内核
 
-- `kernel/patches/0001`–`0039` 是当前工作系列，`scripts/prepare_kernel_tree.sh`
+- `kernel/patches/0001`–`0047` 是当前工作系列，`scripts/prepare_kernel_tree.sh`
   会按文件名顺序全部应用（glob 顺序即应用顺序）。
   `0026`–`0039` 是 KMS（mmsys/mutex/OVL0/RDMA0/DSC/DSI cold-init、
   panel 全初始化时序、DCS debugfs、DSC encoder/PPS）。
+  `0040`、`0044`、`0047` 涉及 MT6375 共享锁及电源状态上报，
+  `0041`–`0043`、`0045`–`0046` 调整显示同步、面板时序及关屏流程。
 - `kernel/configs/mt6855_beryl_defconfig` 已从 base 重置，只打开验证过的
   符号：`ARM_MEDIATEK_CPUFREQ_HW`、`KEYBOARD_MTK_KPD`、`PINCTRL_MT6855`、
   `GPIO_SHARED_PROXY`、`MTK_LVTS_THERMAL_DEBUGFS`、
@@ -217,7 +219,7 @@ prebuilt/vendor_boot-mainline.img # 原厂 vendor_boot（recovery 用）
 ### 6.1 构建
 
 ```sh
-scripts/prepare_kernel_tree.sh   # 一次性：base + 0001–0039 + DTS
+scripts/prepare_kernel_tree.sh   # 一次性：base + 0001–0047 + DTS
 scripts/build_kernel.sh          # Image -> prebuilt/boot-mainline.img
 scripts/build_initramfs.sh       # -> prebuilt/init_boot-linux.img
 scripts/build_beryl_pmif.sh
@@ -228,6 +230,9 @@ scripts/build_mt6369_vtp.sh
 scripts/build_mt6369_sdcard.sh
 scripts/build_scp_transport.sh
 scripts/build_sensorhub.sh
+scripts/build_pvrsrvkm.sh       # 可选，需 DDK 源码
+scripts/check_rootfs_modules.sh  # 可选，离线检查模块打包与加载依赖
+scripts/fetch_docker_cli.sh
 scripts/build_buffyboard.sh
 scripts/build_sensors_tool.sh
 DTBO_IMAGE=$PWD/prebuilt/stock-dtbo_a.img scripts/dtb/build-kms.sh

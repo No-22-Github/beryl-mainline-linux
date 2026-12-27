@@ -1,5 +1,10 @@
 # 交接：beryl KMS/DSC 现状（2026-12-12）
 
+> 仓库更新：补丁已到 `0047`。下文的 `#102` 和 `0001–0040` 是当时的真机记录。
+> 最新功能见 [STATUS](STATUS.md)，GPU 依赖见 [DENIAL_GPU](DENIAL_GPU.md)。
+> rootfs 模块按 [清单](../rootfs/debian13/install_modules.sh) 安装。
+> 手动显示恢复工具移至 `tools/diagnostics/`，构建时设置 `INCLUDE_DIAGNOSTICS=1` 可装回原路径。
+
 给下一个会话/agent 的交接文件。当前 **60 Hz DSC KMS 已经在真机上跑通**，
 并且显示代码已完成三轮整理/主线化（DSC 数据表 → `dsi->dsc`/标准 PPS →
 `drm_dsc_config` 贯通到 encoder、route 1 死代码清理、逐补丁检查脚本）。

@@ -2,14 +2,15 @@
 
 Mainline Linux (`7.4.0-rc6`) + **Debian 13 (Trixie) ARM64** port for **Xiaomi Redmi Note 14 5G** (codename `beryl`, model `24094RAD4C`, MediaTek **MT6855** / Dimensity 7025-Ultra + **MT6631** CONNAC 1.x Wi-Fi).
 
-Runs pure native ARM64 Linux directly on bare metal with **zero Android userspace**, full 108 GB UFS storage, 1080×2400 AMOLED console, USB CDC-ECM Ethernet, working onboard Wi-Fi (`wlan0`), touchscreen, keys, cpufreq and thermal sensors.
+Boots Debian directly on bare metal with full 108 GB UFS storage, 1080×2400 AMOLED console, USB CDC-ECM Ethernet, working onboard Wi-Fi (`wlan0`), touchscreen, keys, cpufreq and thermal sensors.
 
 The kernel is upstream Linux `7.4.0-rc6` plus the documented patch series in
-`kernel/patches/0001`–`0039` and ported out-of-tree Wi-Fi modules. For the
+`kernel/patches/0001`–`0047` and ported out-of-tree Wi-Fi modules. For the
 verified feature matrix, build/flash commands and known blockers, see
 [`docs/STATUS.md`](docs/STATUS.md); display is KMS route 2 (DSC) at 60 Hz
-(compressed 8 bpp) with the LK-handover/`simpledrm` path as fallback, and the GPU
-is blocked on unpublished firmware.
+(compressed 8 bpp) with the LK-handover/`simpledrm` path as fallback. PowerVR acceleration uses
+libhybris and Android GPU/Bionic libraries mounted read-only from the original
+`super` partition. See [GPU setup](docs/DENIAL_GPU.md).
 
 ---
 
@@ -38,7 +39,7 @@ is blocked on unpublished firmware.
 | **Hardware RTC (MT6685 on SPMI)** | ✅ Working | minimal out-of-tree `drivers/mt6685_rtc` (SPMI SID 9 via the AP PMIF registers, same primitives as `wmt_drv`): read/set time, registered as `rtc0`; `beryl-hwclock.service` saves the clock on shutdown. Used by the kernel/`systemd-timesyncd` when NTP is unavailable |
 | **Sensors (SCP sensor hub / IIO)** | ✅ Working | `beryl_scp_transport` + `beryl_sensorhub` attach to the LK-preloaded RV55 `scp.img` (secure SMC release + mbox3 direct IPI), enumerating 27 sensors and exposing standard IIO devices (`lsm6dsvq` accel/gyro, `qmc6308` mag + tilt-compensated compass, `sip1328_als` light, step counter) with triggered buffer & `iio-sensor-proxy` support |
 | **USB Host / Type-C Hub** | 🚧 Partial | MUSB dual-role + MT6375 TCPC patches are in; gadget/`usb0` is stable, but the role switch reports `none` at boot and host mode needs a manual role switch. No reliable automatic ID/VBUS detection |
-| **GPU (PowerVR IMG BXM-8-256, `35.3.408.101`)** | ⛔ Blocked (Volcanic FW/KM) | Volcanic core; Mesa merged `bxm-8-256.h` in `mesa/mesa!46720`, and a firmware tracking request has been filed on `gitlab.freedesktop.org/imagination/linux-firmware`, but upstream Volcanic kernel support and firmware are not released yet. Fallback is porting the public vendor DDK 25.1 KM. See `docs/GPU_ORBITAL_FEASIBILITY.md` |
+| **GPU (PowerVR BXM-8-256)** | ✅ Vulkan via vendor driver | DDK 25.1, libhybris and the beryl Vulkan ICD. Requires stock Android libraries. |
 
 ---
 
@@ -59,6 +60,7 @@ is blocked on unpublished firmware.
 │   │   ├── 0022–0024                            # MT6855 MIPI-TX PHY, DSI LK handover, o17 panel/backlight
 │   │   ├── 0025-power-supply-mt6375-beryl-battery.patch # built-in MT6375 battery/charger
 │   │   ├── 0026–0039                            # KMS: mmsys/mutex/OVL/RDMA/DSI cold-init, DSC encoder, panel init
+│   │   ├── 0040–0047                            # MT6375 locking/reporting, DSC and panel sequencing
 │   │   └── wip/                                 # DSC/PQ0/Goodix experiments (not applied)
 │   ├── configs/
 │   │   └── mt6855_beryl_defconfig               # Minimal savedefconfig (config source of truth)
@@ -122,7 +124,7 @@ is blocked on unpublished firmware.
 4. **Onboard Wi-Fi (`MT6631` A-die)**:
    - Requires MT6855-specific D-die ↔ A-die SPI pinmux (`GPIO+0x470/0x480` + `IOCFG_RT 0x11EC0000`), direct SPMI PMIF writes to MT6363 (`VRFIO18`) / MT6369 (`VCN33_1`, `VCN33_2` @ 2.8V) / MT6685 clock unlock, `AP_RGU+0x200` bit 14 & `AP_RGU+0x208` bit 5 CPU reset release, direct `CONSYS_EMI_MAPPING` (`0x10001380`), and EMI ROM patch download (`mtk_wcn_soc_rom_patch_dwn`, `soc2_2_ram_*_1b_1_hdr.bin`) before releasing CONNSYS MCU reset.
    - ROM patch (`soc2_2_ram_*_1b_1_hdr.bin`) and RAM code (`WIFI_RAM_CODE_soc2_2_1b_1.bin`) come from stock `/vendor/firmware/`; the board NVRAM (`WIFI_NVRAM.bin`, extracted from the stock `nvram` partition) provides the real MAC and RF calibration.
-   - No Android userspace at runtime: WMT is initialised in-kernel (`wmt_detect_kernel_init`), the driver powers the chip on itself, and only the generic `modules-load.d` / `modprobe.d` / `wpa_supplicant.conf` files are involved.
+   - Wi-Fi needs no Android loader. WMT is initialised in-kernel (`wmt_detect_kernel_init`), the driver powers the chip on itself, and only the generic `modules-load.d` / `modprobe.d` / `wpa_supplicant.conf` files are involved.
 
 ---
 
@@ -137,11 +139,27 @@ scripts/build_wifi_modules.sh    # CONNAC/WMT stack -> prebuilt/modules
 scripts/build_rtc_module.sh      # MT6685 RTC -> prebuilt/modules
 scripts/build_mt6363_keys.sh     # PMIC keys -> prebuilt/modules
 scripts/build_mt6369_vtp.sh      # VTP regulator -> prebuilt/modules
+scripts/build_mt6369_sdcard.sh   # microSD regulators
 scripts/build_scp_transport.sh   # SCP mbox/IPI transport -> prebuilt/modules
 scripts/build_sensorhub.sh       # SCP sensorhub IIO -> prebuilt/modules
+scripts/build_pvrsrvkm.sh       # optional, requires the PowerVR DDK source
+scripts/build_buffyboard.sh
+scripts/build_sensors_tool.sh
+scripts/check_rootfs_modules.sh  # optional offline packaging and dependency checks
 scripts/fetch_docker_cli.sh      # arm64 docker CLI (trixie docker.io ships no CLI)
 rootfs/debian13/build_debian.sh  # systemd rootfs -> prebuilt/userdata-debian.img
 ```
+
+[`install_modules.sh`](rootfs/debian13/install_modules.sh) lists the 12 required
+modules and includes PowerVR when present. It checks module names, the kernel
+release in the build volume and consistent vermagic. Rebuild modules after
+kernel changes even when the release string stays the same. Only the deployed
+Wi-Fi filename `wlan_drv_gen4m_6855.ko` goes into the image.
+
+The manual [display recovery tool](tools/diagnostics/beryl-display-reset)
+writes hardware registers directly. Set `INCLUDE_DIAGNOSTICS=1` when running
+`build_debian.sh` to install it at `/usr/local/sbin/beryl-display-reset`.
+The default image omits it. SCP probe and release modules remain manual-only.
 
 The kernel tree is kept in the `mt6855-linux-src` Docker volume, so rebuilds are
 incremental. `kernel/configs/mt6855_beryl_defconfig` is a curated savedefconfig
@@ -168,7 +186,7 @@ DTBO_IMAGE=$PWD/prebuilt/stock-dtbo_a.img \
 
 `scripts/dtb/build-flashables.sh` is still the plain path for non-display DT
 changes.  See `scripts/dtb/README.md` for the path A/B details and the stock
-`dtbo_a` prerequisite.  The kernel side is patches `0022`–`0039`
+`dtbo_a` prerequisite.  The kernel side is patches `0022`–`0039`, `0041`–`0043`, `0045`–`0046`
 (PHY / DSI handover / panel / KMS DSC) plus the display options in
 `kernel/configs/mt6855_beryl_defconfig`.
 

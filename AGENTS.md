@@ -5,8 +5,8 @@ Guidance for coding agents working in this repository.
 ## What this is
 
 Mainline Linux (`7.4.0-rc6`) + Debian 13 (Trixie) ARM64 running natively on a
-Xiaomi Redmi Note 14 5G (`beryl`, MediaTek MT6855, MT6631 Wi-Fi), with no
-Android userspace. The goal is a postmarketOS-like port: systemd + Docker +
+Xiaomi Redmi Note 14 5G (`beryl`, MediaTek MT6855, MT6631 Wi-Fi), with Debian userspace.
+PowerVR acceleration uses libhybris and stock Android GPU/Bionic libraries. The goal is a postmarketOS-like port: systemd + Docker +
 NetworkManager, touch/keyboard, cpufreq and KMS display today; audio and
 cellular later.
 See `docs/STATUS.md` for the verified working/blocked matrix.
@@ -63,6 +63,8 @@ scripts/build_mt6369_vtp.sh      # mt6369_vtp.ko
 scripts/build_mt6369_sdcard.sh   # mt6369_sdcard.ko (VMCH/VMC for microSD)
 scripts/build_scp_transport.sh   # beryl_scp_transport.ko + .symvers
 scripts/build_sensorhub.sh       # beryl_sensorhub.ko (needs transport .symvers)
+scripts/build_pvrsrvkm.sh       # optional PowerVR module (requires DDK source)
+scripts/check_rootfs_modules.sh  # optional offline module packaging check
 scripts/build_buffyboard.sh      # buffyboard + beryl-osk-trigger -> prebuilt/buffyboard/
 scripts/build_sensors_tool.sh    # beryl-sensors HUD -> prebuilt/tools-arm64/
 scripts/fetch_docker_cli.sh      # once: prebuilt/docker-cli/docker
@@ -138,7 +140,7 @@ ping -c1 223.5.5.5
 
 ## Repository map
 
-- `kernel/patches/` — working series `0001`–`0040`; `wip/` holds abandoned or
+- `kernel/patches/` — working series `0001`–`0047`; `wip/` holds abandoned or
   dangerous experiments (forced DISP gates, wrong Goodix panel, SPI clock
   fallback, 90/120 FFC reference) that are **not** applied.
 - `kernel/configs/` — defconfig; `kernel/dts/` — stock simplefb DTS, live DT

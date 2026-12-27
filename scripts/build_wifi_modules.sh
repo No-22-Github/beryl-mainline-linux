@@ -140,5 +140,9 @@ ls -la "$SCRATCH/out/modules"
 # Publish into prebuilt/modules so build_debian.sh (and the documented build
 # order in AGENTS.md) pick up the freshly built stack.
 mkdir -p "$REPO/prebuilt/modules"
-cp "$SCRATCH/out/modules/"*.ko "$REPO/prebuilt/modules/"
+for module in "$SCRATCH/out/modules/"*.ko; do
+    # Keep the unstripped kbuild object in scratch for debugging only.
+    [[ ${module##*/} == wlan_6855_axi.ko ]] && continue
+    cp "$module" "$REPO/prebuilt/modules/"
+done
 echo "== installed into $REPO/prebuilt/modules"

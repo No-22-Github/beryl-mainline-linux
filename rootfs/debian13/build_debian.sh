@@ -16,7 +16,8 @@
 # Requires: Docker (arm64) and prebuilt/modules/*.ko built against the kernel.
 #
 # Usage: rootfs/debian13/build_debian.sh
-# Env:   FS=ext4|btrfs  image filesystem (default ext4)
+# Env:   INCLUDE_DIAGNOSTICS=1  include manual display recovery tool
+#        FS=ext4|btrfs  image filesystem (default ext4)
 #        SIZE=...       initial image size; grows online to the full partition
 set -euo pipefail
 
@@ -26,6 +27,11 @@ OUT="$REPO/prebuilt"
 BASE="$OUT/rootfs-build"
 TAR="$BASE/debian-base.tar"
 FS=${FS:-ext4}
+INCLUDE_DIAGNOSTICS=${INCLUDE_DIAGNOSTICS:-0}
+case "$INCLUDE_DIAGNOSTICS" in
+    0|1) ;;
+    *) echo "INCLUDE_DIAGNOSTICS must be 0 or 1" >&2; exit 1 ;;
+esac
 case "$FS" in
 ext4)
     KSIZE=${SIZE:-1500M}
@@ -96,6 +102,9 @@ docker run --rm --platform linux/arm64 \
     -v "$HERE/etc":/overlay-etc:ro \
     -v "$HERE/usr":/overlay-usr:ro \
     -v "$OUT/firmware":/firmware:ro \
+    -v "$HERE/install_modules.sh":/install_modules.sh:ro \
+    -v "$REPO/tools/diagnostics":/diagnostics:ro \
+    -e "INCLUDE_DIAGNOSTICS=$INCLUDE_DIAGNOSTICS" \
     -v "$OUT/modules":/modules:ro \
     -v "$OUT/docker-cli":/docker-cli:ro \
     -v "$OUT/buffyboard":/buffyboard:ro \
@@ -124,9 +133,12 @@ else
 fi
 chmod 755 /tmp/rootfs/usr/local/sbin/beryl-resize \
     /tmp/rootfs/usr/local/sbin/beryl-screen /tmp/rootfs/usr/local/sbin/beryl-usb-gadget \
-    /tmp/rootfs/usr/local/sbin/beryl-display-reset /tmp/rootfs/usr/local/sbin/beryl-update-issue \
+    /tmp/rootfs/usr/local/sbin/beryl-update-issue \
     /tmp/rootfs/usr/local/sbin/beryl-osk /tmp/rootfs/usr/local/sbin/beryl-mount-android-blobs \
     /tmp/rootfs/usr/local/bin/beryl-denial
+if [ "$INCLUDE_DIAGNOSTICS" = 1 ]; then
+    install -m755 /diagnostics/beryl-display-reset /tmp/rootfs/usr/local/sbin/
+fi
 chown root:root /tmp/rootfs/etc/NetworkManager/dispatcher.d/90-beryl-issue
 chmod 755 /tmp/rootfs/etc/NetworkManager/dispatcher.d/90-beryl-issue
 chmod 600 /tmp/rootfs/etc/NetworkManager/system-connections/*.nmconnection 2>/dev/null || true
@@ -184,16 +196,8 @@ if [ -f /firmware/powervr/rgx.fw ]; then
     ln -sf rgx.sh /tmp/rootfs/lib/firmware/rgx.sh.35.3.408.101
 fi
 
-echo "--- out-of-tree modules -> /lib/modules/<vermagic>/extra"
-KVER=$(strings /modules/wlan_drv_gen4m_6855.ko | sed -n "s/^vermagic=\([^ ]*\) .*/\1/p" | head -1)
-[ -n "$KVER" ] || { echo "cannot determine vermagic" >&2; exit 1; }
-echo "kernel release: $KVER"
-mkdir -p "/tmp/rootfs/lib/modules/$KVER/extra"
-cp /modules/*.ko "/tmp/rootfs/lib/modules/$KVER/extra/"
-# copies of the kernel metadata let depmod resolve built-in dependencies
-cp /kern/linux/modules.builtin "/tmp/rootfs/lib/modules/$KVER/" 2>/dev/null || true
-cp /kern/linux/modules.builtin.modinfo "/tmp/rootfs/lib/modules/$KVER/" 2>/dev/null || true
-depmod -b /tmp/rootfs "$KVER"
+echo "--- out-of-tree modules"
+bash /install_modules.sh /tmp/rootfs /modules /kern/linux
 
 echo "--- enable services (offline systemctl inside the rootfs)"
 SYSTEMD_OFFLINE=1 chroot /tmp/rootfs /bin/systemctl enable \

@@ -1,8 +1,8 @@
 #!/bin/bash
 # Build the read-only SCP diagnostic module against the kernel tree in the
 # mt6855-linux-src Docker volume.  The result is deliberately installed to
-# prebuilt/scp-probe/, NOT prebuilt/modules: build_debian.sh copies every
-# /modules/*.ko into userdata, and this probe must never be auto-loaded.
+# prebuilt/scp-probe/, outside the rootfs module allowlist.
+# This probe must never be auto-loaded.
 #
 # Usage: scripts/build_scp_probe.sh
 set -euo pipefail
