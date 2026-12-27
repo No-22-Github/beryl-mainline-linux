@@ -1,6 +1,6 @@
 # 交接：beryl KMS/DSC 现状（2026-12-12）
 
-> 仓库更新：补丁已到 `0047`。下文的 `#102` 和 `0001–0040` 是当时的真机记录。
+> 仓库更新：补丁已到 `0048`。下文的 `#102` 和 `0001–0040` 是当时的真机记录。
 > 最新功能见 [STATUS](STATUS.md)，GPU 依赖见 [DENIAL_GPU](DENIAL_GPU.md)。
 > rootfs 模块按 [清单](../rootfs/debian13/install_modules.sh) 安装。
 > 手动显示恢复工具移至 `tools/diagnostics/`，构建时设置 `INCLUDE_DIAGNOSTICS=1` 可装回原路径。

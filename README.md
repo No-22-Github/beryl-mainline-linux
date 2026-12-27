@@ -5,7 +5,7 @@ Mainline Linux (`7.4.0-rc6`) + **Debian 13 (Trixie) ARM64** port for **Xiaomi Re
 Boots Debian directly on bare metal with full 108 GB UFS storage, 1080×2400 AMOLED console, USB CDC-ECM Ethernet, working onboard Wi-Fi (`wlan0`), touchscreen, keys, cpufreq and thermal sensors.
 
 The kernel is upstream Linux `7.4.0-rc6` plus the documented patch series in
-`kernel/patches/0001`–`0047` and ported out-of-tree Wi-Fi modules. For the
+`kernel/patches/0001`–`0048` and ported out-of-tree Wi-Fi modules. For the
 verified feature matrix, build/flash commands and known blockers, see
 [`docs/STATUS.md`](docs/STATUS.md); display is KMS route 2 (DSC) at 60 Hz
 (compressed 8 bpp) with the LK-handover/`simpledrm` path as fallback. PowerVR acceleration uses
@@ -61,6 +61,7 @@ libhybris and Android GPU/Bionic libraries mounted read-only from the original
 │   │   ├── 0025-power-supply-mt6375-beryl-battery.patch # built-in MT6375 battery/charger
 │   │   ├── 0026–0039                            # KMS: mmsys/mutex/OVL/RDMA/DSI cold-init, DSC encoder, panel init
 │   │   ├── 0040–0047                            # MT6375 locking/reporting, DSC and panel sequencing
+│   │   ├── 0048                                 # Scope LK framebuffer and UFS workarounds
 │   │   └── wip/                                 # DSC/PQ0/Goodix experiments (not applied)
 │   ├── configs/
 │   │   └── mt6855_beryl_defconfig               # Minimal savedefconfig (config source of truth)

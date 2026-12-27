@@ -140,7 +140,7 @@ ping -c1 223.5.5.5
 
 ## Repository map
 
-- `kernel/patches/` — working series `0001`–`0047`; `wip/` holds abandoned or
+- `kernel/patches/` — working series `0001`–`0048`; `wip/` holds abandoned or
   dangerous experiments (forced DISP gates, wrong Goodix panel, SPI clock
   fallback, 90/120 FFC reference) that are **not** applied.
 - `kernel/configs/` — defconfig; `kernel/dts/` — stock simplefb DTS, live DT

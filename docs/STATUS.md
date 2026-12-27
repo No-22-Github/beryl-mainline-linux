@@ -130,10 +130,11 @@ PPS 通过 mainline `drm_dsc_pps_payload_pack()` 生成，与 vendor 89 字节
 
 ### 5.1 内核
 
-- `kernel/patches/0001`–`0047` 是当前工作系列，`scripts/prepare_kernel_tree.sh`
+- `kernel/patches/0001`–`0048` 是当前工作系列，`scripts/prepare_kernel_tree.sh`
   会按文件名顺序全部应用（glob 顺序即应用顺序）。
   `0026`–`0039` 是 KMS（mmsys/mutex/OVL0/RDMA0/DSC/DSI cold-init、
   panel 全初始化时序、DCS debugfs、DSC encoder/PPS）。
+  `0048` 限定 LK framebuffer 预留与 UFS 黑名单例外的生效范围（#110 已验证）。
   `0040`、`0044`、`0047` 涉及 MT6375 共享锁及电源状态上报，
   `0041`–`0043`、`0045`–`0046` 调整显示同步、面板时序及关屏流程。
 - `kernel/configs/mt6855_beryl_defconfig` 已从 base 重置，只打开验证过的
@@ -219,7 +220,7 @@ prebuilt/vendor_boot-mainline.img # 原厂 vendor_boot（recovery 用）
 ### 6.1 构建
 
 ```sh
-scripts/prepare_kernel_tree.sh   # 一次性：base + 0001–0047 + DTS
+scripts/prepare_kernel_tree.sh   # 一次性：base + 0001–0048 + DTS
 scripts/build_kernel.sh          # Image -> prebuilt/boot-mainline.img
 scripts/build_initramfs.sh       # -> prebuilt/init_boot-linux.img
 scripts/build_beryl_pmif.sh

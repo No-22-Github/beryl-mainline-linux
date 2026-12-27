@@ -12,8 +12,8 @@
 | 项 | 位置 | 为什么 | 风险 | 正规做法 |
 | --- | --- | --- | --- | --- |
 | 🔴 原厂 DTB 启动 | `kernel/dts/stock_mt6855_beryl_simplefb.dts` + `scripts/dtb`（clean DTS 仍未接管） | 与 LK/DTBO、简单 framebuffer、预留内存完全匹配 | DT 不可维护；改外设要改反编译 DTS | 完成 `mt6855.dtsi` + board DTS，自建 vendor_boot |
-| 🔴 framebuffer `nomap` 硬编码 | `0001-...patch` → `arch/arm64/mm/init.c`：`0xfe0c0000 + 0x01f30000` | LK 的 video-mode framebuffer 与 memblock 冲突，`simpledrm` 需要 `ioremap_wc` | 地址/尺寸写死；换面板或 LK 版本会错 | 正确 `reserved-memory` + DRM/KMS |
-| 🔴 UFS initcall 黑名单绕过 | `0001` → `init/main.c`：对 `ufshcd_core_init` 特判返回 false | LK 自带的 cmdline 含 `initcall_blacklist=ufshcd_core_init`，UFS 起不来 | 字符串特判很脆；无法从内核侧改 LK 的 cmdline | 改 LK/替换 bootloader，去掉黑名单 |
+| 🔴 framebuffer `nomap` 硬编码 | `0001` + `0048` → `arch/arm64/mm/init.c`，匹配 MT6855/beryl 与 chosen 下 simple-framebuffer 的 `0xfe0c0000 + 0x01f30000` | LK 的 video-mode framebuffer 与 memblock 冲突，`simpledrm` 需要 `ioremap_wc` | 地址/尺寸写死；换面板或 LK 版本会错 | 正确 `reserved-memory` + DRM/KMS |
+| 🔴 UFS initcall 黑名单绕过 | `0001` + `0048` → `init/main.c`，只在 MT6855/beryl 解析黑名单时跳过 `ufshcd_core_init` | LK 自带的 cmdline 含 `initcall_blacklist=ufshcd_core_init`，UFS 起不来 | 原厂 DT 根节点只标 SoC，同 SoC 上仍会跳过该项 | 改 LK/替换 bootloader，去掉黑名单 |
 | 🔴 USB T-PHY 魔数序列 | `0001` → `phy-mtk-tphy.c`：`P2C_FORCE_VBUSVALID`/`SUSPENDM`/DTM1 位 | MT6855 手机产品需要该唤醒序列，否则 MUSB 枚举失败 | 魔数与 downstream 绑定；已按 board compatible gate，不再影响其他 SoC | 正确的 OTG/PHY 支持（含 TCPC） |
 | 🔴 i2c 时钟缺失兜底 | `0002` → `i2c-mt65xx.c`：无 main/dma clock 时假设 26 MHz，并加 mt6983 兼容 | 没有 MT6855 时钟驱动，i2c 必须能 probe（电池依赖） | 频率假设；总线速率可能不准；已 gate 到 MT6855 | `clk-mt6855` 后去掉兜底 |
 | 🔴 I2C0 gate 直接写 CLR 寄存器 | `0013-i2c-mt65xx-enable-i2c0-clocks.patch` | MT6855 的 I2C0 gate 在 IMP1，且 MTK SET 寄存器是“关”、CLR 是“开”；没有 clk 驱动 | 硬编码 topckgen/PERAO0 地址；与未来 clk 驱动冲突 | `clk-mt6855` gate provider + DT `clocks` |
