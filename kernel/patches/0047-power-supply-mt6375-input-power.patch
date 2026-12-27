@@ -1,0 +1,81 @@
+Subject: [PATCH] power: supply: mt6375-beryl: expose charger input power
+
+Use the existing CHGVIN and IBUS measurements from one refresh, reject
+timed-out conversions and avoid reporting stale readings on ADC errors.
+
+--- a/drivers/power/supply/mt6375_beryl.c
++++ b/drivers/power/supply/mt6375_beryl.c
+@@ -65,6 +65,7 @@
+ 	struct delayed_work work;
+ 	int retries;
+ 	bool registered;
++	bool input_valid;
+ };
+ 
+ static struct mt6375_batt *g_batt;
+@@ -93,6 +94,11 @@
+ 		if (!(v & 0xf0))
+ 			break;
+ 		usleep_range(1000, 1500);
++	}
++
++	if (i == 50) {
++		ret = -ETIMEDOUT;
++		goto out;
+ 	}
+ 
+ 	ret = mt6375_pmu_read_locked(b->adap, result_reg, d, 2);
+@@ -210,12 +216,14 @@
+ 	if (v >= 0)
+ 		b->vbat_mv = v;
+ 	v = adc_mv(b, ADC_CH_CHGVIN, 6250);
++	b->input_valid = v >= 0;
+ 	if (v >= 0)
+ 		b->vbus_mv = v;
+ 	v = adc_mv(b, ADC_CH_IBAT, 2500);
+ 	if (v >= 0)
+ 		b->ibat_ma = v;
+ 	v = adc_mv(b, ADC_CH_IBUS, 2500);
++	b->input_valid &= v >= 0;
+ 	if (v >= 0)
+ 		b->ibus_ma = v;
+ 	{
+@@ -292,6 +300,20 @@
+ 	.get_property = mt6375_get_property,
+ };
+ 
++/* Charger input, including any charging load. mV * mA = microwatts. */
++static ssize_t input_power_uw_show(struct device *dev,
++				   struct device_attribute *attr, char *buf)
++{
++	struct mt6375_batt *b = dev_get_drvdata(dev);
++
++	mt6375_update(b);
++	guard(mutex)(&b->lock);
++	if (!b->input_valid)
++		return -EIO;
++	return sysfs_emit(buf, "%llu\n", (u64)b->vbus_mv * b->ibus_ma);
++}
++static DEVICE_ATTR_RO(input_power_uw);
++
+ static ssize_t charge_enable_show(struct device *dev,
+ 				  struct device_attribute *attr, char *buf)
+ {
+@@ -377,6 +399,9 @@
+ 	if (IS_ERR(b->psy))
+ 		return PTR_ERR(b->psy);
+ 
++	platform_set_drvdata(mt6375_pdev, b);
++	if (device_create_file(&mt6375_pdev->dev, &dev_attr_input_power_uw))
++		pr_warn("mt6375: charger input measurement unavailable\n");
+ 	device_create_file(&mt6375_pdev->dev, &dev_attr_charge_enable);
+ 	b->registered = true;
+ 
+@@ -425,6 +450,7 @@
+ 		return;
+ 	cancel_delayed_work_sync(&b->work);
+ 	if (b->registered) {
++		device_remove_file(&mt6375_pdev->dev, &dev_attr_input_power_uw);
+ 		device_remove_file(&mt6375_pdev->dev, &dev_attr_charge_enable);
+ 		power_supply_unregister(b->psy);
+ 		platform_device_unregister(mt6375_pdev);

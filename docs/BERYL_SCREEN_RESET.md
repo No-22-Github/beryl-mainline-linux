@@ -1,6 +1,6 @@
 # Beryl 长时间熄屏复位排查
 
-2026-12-27，内核 #108，KMS route 2 DSC，Pulsar EGLFS，USB 供电。设备目前保留应用层纯黑模式。不要用长时间写入 `bl_power=1` 作为日常熄屏操作。
+2026-12-27，#109 已在 Pulsar EGLFS 上启用完整 DPMS 停流。USB 输入平均功率从仅面板休眠的 0.863 W 降至 0.621 W。以下按排查顺序记录，#108 的限制与临时配置见各小节。
 
 ## 复位记录
 
@@ -42,3 +42,118 @@ ssh root@172.16.42.1 'python3 -' < tools/beryl-reset-log.py
 | GPU IRQ 计数 | 494794 → 531949 |
 
 这次未复现，不能把故障归因于单条 DCS 命令。该实验保留 Pulsar，改变了按键与硬件关屏的时间关系、全黑输出、轮询频率和 USB 流量。它没有排除应用交互、低负载时序或外部复位。此前的 71.9 秒是最后一次成功采样时间，不是固定超时阈值。后续优先在自然复现后采集复位记录，再对照原路径与分离路径。不能凭一次通过撤销纯黑模式。
+
+## 实体电源键与 MT6363 中断，2026-12-27 下午
+
+补查启动 ID 前缀 `bc91efc9` 的日志，开机后 1648.03 秒出现实体按键，
+1648.22 秒 Pulsar 报 `Screen OFF (OLED black frame)`，最后一条 journal
+在 1714.01 秒。下一次启动记录仍为 `Warm_reset`。因此纯黑模式也遇到了
+复位。软件注入能测试应用，但绕过了 MT6363 的实体按键中断。
+
+在 #108、USB 供电、Pulsar 纯黑模式下，启动 ID 前缀 `8d95bbb8`：
+
+* 按键前 MT6363 SID 4 的 PSC 中断使能 `0x90f=0x09`，状态 `0x91b=0`。
+  旧驱动在 126.83 秒报告松开。143.34 秒读到 `TOPSTATUS=0x1e`
+  （已松开），但 `0x91b=0x09`。仅向后者写回这两位，回读为零。
+  直到 233.84 秒卸载旧模块，手机未重启。
+* 热加载新模块，重启 Pulsar 重新打开 evdev。第二次实体短按，
+  驱动在 245.79 和 245.92 秒分别确认 `0x01` 和 `0x08`，Pulsar 熄屏一次。
+  252.62 秒回读 `0x91b=0`，使能仍为 `0x09`，长按寄存器
+  `0xa0e/0xa0f` 仍为 `0x04/0x01`。
+
+寄存器和中断号可对照小米 beryl-u-oss 的
+[registers.h](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/beryl-u-oss/include/linux/mfd/mt6363/registers.h)、
+[core.h](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/beryl-u-oss/include/linux/mfd/mt6363/core.h)
+和 [PMIC 中断处理](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/beryl-u-oss/drivers/mfd/mtk-spmi-pmic.c)。
+这里只认领 PWRKEY 和 PWRKEY_R，未接管全局中断控制器。
+
+同一进程（PID 3058）从 245.96 秒熄屏到 381.91 秒亮屏，约 136 秒。
+第三次实体短按再次确认 `0x01` 和 `0x08`，用户确认亮屏正常。
+389.17 秒回读 `0x91b=0`。手机已更新 `extra/mt6363_keys.ko`，
+原版备份在手机 `/root/beryl-backups/mt6363_keys-before-psc.ko`。
+本次验证使用热加载，保留 Pulsar 纯黑模式。尚未测冷启动后加载和 DCS
+长时间休眠。确认了旧驱动遗漏中断确认，尚未追到哪一级硬件发出复位信号。
+
+唤醒后继续观测到开机 514.29 秒，已过 132 秒。启动 ID 和 Pulsar PID 未变，
+系统 running，按键轮询 busy/error 均为 0，无中断确认失败日志。
+
+## 原厂面板流程与恢复硬件息屏
+
+从本地 beryl Android 16 OTA `OS3.0.306.0.WOQCNXM` 的 `vendor_boot.img`
+重新提取 `lib/modules/dsi_panel_o17_38_0c_0a_fhdp_vdo.ko`，与本地分析副本
+逐字节一致，SHA-256 为 `d67b6606c13a616b340946b2a6df9aacd77526604d560fa4dede61c056af55ff`。
+用 `llvm-objdump -dr` 和 `llvm-readelf -p .rodata.str1.1` 核对：
+
+* `lcm_disable`（0x924）依次发 `9f a5 a5`、`28`，等 20 ms，再发 `10`，等 150 ms。
+* `lcm_unprepare`（0xac4）把 reset 置 0，等 20 ms，再把 vci 置 0。
+  上述为模块内的两个回调，无法从中推断 Android 每次短按都会执行完整掉电。
+
+#108 上 Pulsar EGLFS 持有 DRM master。临时开启 DPMS 后，短按模拟输入使
+`card0-DSI-1/dpms` 从 On 变 Off，CRTC active 从 1 变 0，OVL 中断在两秒内
+保持 72742。唤醒后恢复 On、active=1，面板电源模式回到 `0x9f`。
+但停流期间 `mtk_crtc_atomic_disable` 等待 vblank 超时，Qt 在 CRTC
+关闭后仍提交 page flip，出现 EINVAL。未保留此配置。
+
+日常使用 Pulsar 默认 `backlight`，取消 `PULSAR_OLED_BLACKOUT=1`。
+原覆盖文件备份在手机 `/root/beryl-backups/oled-blackout.conf`。
+该路径发送标准 `28`、`10` 和相同等待时间，唤醒发送 `11`、等 120 ms、
+`29` 并恢复亮度。保留供电和扫描，不执行原厂完整 unprepare。
+调试时可读 `/sys/kernel/debug/o17-panel/dcs_read` 的 `0x0a`，
+读取会短暂停流，不应循环轮询。
+
+### 唤醒与 debugfs 并发
+
+同一轮启动 676.97 秒实体键熄屏，面板电源模式 `0x08`，持续约 135 秒
+未复位。812.08 秒实体键唤醒时，调试程序看到 `bl_power=0` 立即读取
+`dcs_read`，恰好在 `0x11` 与 `0x29` 之间。DSI 暂停时内核报
+`START=0`、`sending dcs data 29 failed: -19`，屏幕没有亮。
+因此 `bl_power` 是请求状态，不代表面板已完成切换。重新唤醒并重启
+Pulsar 后恢复。停止并发读取后，848.65–851.19 和 852.82–855.05 秒
+两轮实体按键均正常，用户确认可见画面。
+
+[0045 面板互斥补丁](../kernel/patches/0045-drm-panel-o17-serialize-dcs-debug-reads.patch)
+为 debugfs 读取与 backlight 更新增加同一把面板锁，覆盖唤醒等待时间。
+已在准备好的内核树检查应用并在隔离目录编译面板对象，未刷入 #108。
+它只保护这两条路径，不保证可与整个 DRM modeset 并发。现用内核避免
+在息屏、亮屏、调光及模式切换期间读取面板。
+
+最后经 evdev 注入短按，867.51–1003.79 秒连续休眠 136 秒，期间
+27 次采样均为 `bl_power=1`，唤醒后为 0，亮度在此轮前后均为 3030。
+无新 DCS 发送失败，启动 ID 和 PID 7157 不变。该轮只验证软件路径和
+日志，未在唤醒时再读 DCS。多次重启 Pulsar 后初始亮度 3071 变为
+3030，符合应用按整数百分比换算的损失。
+
+## #109 完整停流与输入功率，2026-12-27
+
+`0043` 在 DSI bridge disable 时等最后一帧 VM_DONE，随后停止 OVL 和 DSC。
+之前的 `mtk_crtc_atomic_disable()` 随后仍让 OVL IRQ 完成 plane disable，
+并等待一次 vblank。停流后没有下一次 IRQ。`0046` 跟踪 bridge 确实已经
+停流的状态，在无 CMDQ 的直接寄存器路径同步提交 plane disable，再关闭
+vblank 和资源。调试用的 DCS 暂停不设置此标志。#109 包括 0045–0047，
+只更新 boot_a，沿用 KMS DTB、原 initramfs 和已修复的按键模块。
+
+Pulsar 在 DPMS Off 前隐藏可见窗口，On 完成后再恢复这些窗口。
+EGLFS 窗口隐藏时不接收 Qt 触摸，使用 FT3519 的 evdev 设备监听
+`ABS_MT_TRACKING_ID`。唤醒触摸结束后释放额外的 fd。旧二进制在 #109
+停流期间仍有 page flip EINVAL，更新后重复 8 轮注入测试（按键、
+触摸各唤醒 4 次），亮度维持 3071，未再出现该错误或内核 vblank 超时。
+
+测试条件为 USB 供电、Wi-Fi 已连接、Pulsar EGLFS、Docker 和后台采集运行。
+暂时关闭充电，所有样本的 IBAT 为 2 mA，结束后回读 charge_enable=1。
+每轮切换后静置 4 秒，约每 1.15 秒读取一次 MT6375。按亮屏、DPMS、
+面板休眠、面板休眠、DPMS 的顺序测试。
+
+| 状态 | 样本 | 平均 USB 输入 | 中位数 | 各轮平均 |
+|---|---:|---:|---:|---|
+| 亮屏，3071/4095 | 14 | 1.429 W | 1.267 W | 1.429 W |
+| backlight，面板休眠 | 40 | 0.863 W | 0.837 W | 0.855 / 0.871 W |
+| DPMS，停流 | 40 | 0.621 W | 0.595 W | 0.606 / 0.637 W |
+
+两轮停流的 OVL 和 GPU IRQ 增量均为 0。CRTC active=0，bl_power=4，
+reset、vci、led-en 为低，MIPI TX PLL 的时钟引用归零。面板休眠时
+OVL 两轮分别增长 2794 和 2791。停流平均少 0.242 W（约 28%）。
+
+以上为短时间 USB 输入测量，
+未覆盖电池供电、长时间待机或同条件原厂 Android。DISP 和 MM_INFRA
+在 genpd 仍为 on，部分时钟是 fixed-clock，引用归零不能证明物理门控。
+按键仍靠 PMIF 轮询，未启用整机 suspend。

@@ -1,0 +1,73 @@
+Subject: [PATCH] drm/panel: serialize O17 debug reads with backlight commands
+
+A GET_POWER_MODE read switches the DSI host out of video mode. If the
+read overlaps EXIT_SLEEP_MODE's 120 ms delay, DISPLAY_ON can fail with
+-ENODEV. Protect the complete backlight transaction and debug read batch
+with a panel-local mutex. Copy to userspace after releasing the lock.
+
+--- a/drivers/gpu/drm/panel/panel-o17-38-0c-0a.c
++++ b/drivers/gpu/drm/panel/panel-o17-38-0c-0a.c
+@@ -19,6 +19,7 @@
+ #include <linux/delay.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
+ 
+ #include <video/mipi_display.h>
+@@ -104,6 +105,8 @@
+ 	struct gpio_desc *vci_gpio;
+ 	struct gpio_desc *led_en_gpio;
+ 	struct backlight_device *backlight;
++	/* Debug reads stop video, while backlight writes need it running. */
++	struct mutex dcs_lock;
+ 	struct dentry *debugfs_dir;
+ 	struct drm_dsc_config dsc;
+ 	struct drm_dsc_picture_parameter_set pps;
+@@ -143,17 +146,19 @@
+ 	int n = 0;
+ 	unsigned int i;
+ 
+-	if (!ctx->prepared)
+-		return -ENODEV;
+-
+-	for (i = 0; i < ARRAY_SIZE(cmds); i++) {
+-		u8 val = 0;
+-		int ret;
+-
+-		ret = mipi_dsi_dcs_read(ctx->dsi, cmds[i], &val, 1);
+-		n += scnprintf(buf + n, sizeof(buf) - n,
+-			       "dcs 0x%02x: ret=%d val=0x%02x\n",
+-			       cmds[i], ret, val);
++	scoped_guard(mutex, &ctx->dcs_lock) {
++		if (!ctx->prepared)
++			return -ENODEV;
++
++		for (i = 0; i < ARRAY_SIZE(cmds); i++) {
++			u8 val = 0;
++			int ret;
++
++			ret = mipi_dsi_dcs_read(ctx->dsi, cmds[i], &val, 1);
++			n += scnprintf(buf + n, sizeof(buf) - n,
++				       "dcs 0x%02x: ret=%d val=0x%02x\n",
++				       cmds[i], ret, val);
++		}
+ 	}
+ 
+ 	return simple_read_from_buffer(ubuf, len, ppos, buf, n);
+@@ -639,6 +644,7 @@
+ 	struct o17_panel *ctx = bl_get_data(bl);
+ 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = ctx->dsi };
+ 
++	guard(mutex)(&ctx->dcs_lock);
+ 	if (!ctx->prepared)
+ 		return 0;
+ 
+@@ -706,6 +712,7 @@
+ 	if (IS_ERR(ctx))
+ 		return PTR_ERR(ctx);
+ 
++	mutex_init(&ctx->dcs_lock);
+ 	ctx->dsi = dsi;
+ 
+ 	/*

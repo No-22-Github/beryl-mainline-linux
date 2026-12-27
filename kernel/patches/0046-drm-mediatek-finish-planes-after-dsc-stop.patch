@@ -1,0 +1,102 @@
+Subject: [PATCH] drm/mediatek: finish plane disables after DSC scanout stops
+
+Once the DSI bridge stops OVL, waiting for a new vblank times out and
+leaves plane updates pending. Apply them synchronously for the stopped
+direct-MMIO pipeline. Keep the normal wait for running outputs and CMDQ.
+
+--- a/drivers/gpu/drm/mediatek/mtk_drm_drv.h
++++ b/drivers/gpu/drm/mediatek/mtk_drm_drv.h
+@@ -84,6 +84,7 @@
+ 
+ struct drm_dsc_config;
+ const struct drm_dsc_config *mtk_dsi_get_dsc(struct device *dev);
++bool mtk_dsi_scanout_stopped(struct device *dev);
+ void mtk_dsi_set_video_sync_cb(struct device *dev,
+ 			       void (*pause_cb)(void *data),
+ 			       void (*resume_cb)(void *data),
+--- a/drivers/gpu/drm/mediatek/mtk_dsi.c
++++ b/drivers/gpu/drm/mediatek/mtk_dsi.c
+@@ -242,6 +242,7 @@
+ 	struct mtk_phy_timing phy_timing;
+ 	int refcount;
+ 	bool enabled;
++	bool scanout_stopped;
+ 	bool lanes_ready;
+ 	bool lk_handover;
+ 	const struct drm_dsc_config *dsc;
+@@ -278,6 +279,18 @@
+ 
+ 	dsi = dev_get_drvdata(dev);
+ 	return dsi ? dsi->dsc : NULL;
++}
++
++/* Only set during bridge disable, never for temporary DCS reads. */
++bool mtk_dsi_scanout_stopped(struct device *dev)
++{
++	struct mtk_dsi *dsi;
++
++	if (!dev || dev->driver != &mtk_dsi_driver.driver)
++		return false;
++
++	dsi = dev_get_drvdata(dev);
++	return dsi && dsi->scanout_stopped;
+ }
+ 
+ void mtk_dsi_set_video_sync_cb(struct device *dev,
+@@ -989,6 +1002,7 @@
+ 	 * engine and bring OVL/DSC/MUTEX up from idle right before switching
+ 	 * to video mode so the compressed stream starts cleanly at frame 0.
+ 	 */
++	dsi->scanout_stopped = false;
+ 	if (dsi->dsc) {
+ 		mtk_dsi_stop(dsi);
+ 		mtk_dsi_reset_engine(dsi);
+@@ -1013,6 +1027,7 @@
+ 		mtk_dsi_stop(dsi);
+ 		mtk_dsi_switch_to_cmd_mode(dsi, VM_DONE_INT_FLAG, 500);
+ 		mtk_dsi_video_pipeline_pause(dsi);
++		dsi->scanout_stopped = true;
+ 		mtk_dsi_reset_engine(dsi);
+ 	}
+ 
+--- a/drivers/gpu/drm/mediatek/mtk_crtc.c
++++ b/drivers/gpu/drm/mediatek/mtk_crtc.c
+@@ -927,6 +927,8 @@
+ 	struct mtk_crtc *mtk_crtc = to_mtk_crtc(crtc);
+ 	struct mtk_ddp_comp *comp = mtk_crtc->ddp_comp[0];
+ 	struct drm_device *dev = mtk_crtc->base.dev;
++	struct mtk_drm_private *priv = dev->dev_private;
++	bool stopped;
+ 	int i;
+ 
+ 	drm_dbg_driver(dev, "%s %d\n", __func__, crtc->base.id);
+@@ -944,6 +946,16 @@
+ 	}
+ 	mtk_crtc->pending_planes = true;
+ 
++	/*
++	 * The DSC bridge drains the last frame and stops OVL before
++	 * atomic_disable. No more OVL IRQs can latch the pending disables.
++	 * The direct-register path must finish them while clocks are on.
++	 */
++	stopped = mtk_dsi_scanout_stopped(mtk_crtc_get_dsi_dev(mtk_crtc));
++#if IS_REACHABLE(CONFIG_MTK_CMDQ)
++	if (mtk_crtc->cmdq_client.chan)
++		stopped = false;
++#endif
+ 	mtk_crtc_update_config(mtk_crtc, false);
+ #if IS_REACHABLE(CONFIG_MTK_CMDQ)
+ 	/* Wait for planes to be disabled by cmdq */
+@@ -952,8 +964,10 @@
+ 				   mtk_crtc->cmdq_vblank_cnt == 0,
+ 				   msecs_to_jiffies(500));
+ #endif
+-	/* Wait for planes to be disabled */
+-	drm_crtc_wait_one_vblank(crtc);
++	if (!stopped)
++		drm_crtc_wait_one_vblank(crtc);
++	else if (!priv->data->shadow_register)
++		mtk_crtc_ddp_config(crtc, NULL);
+ 
+ 	drm_crtc_vblank_off(crtc);
+ 	mtk_crtc_ddp_hw_fini(mtk_crtc);

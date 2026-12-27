@@ -13,8 +13,14 @@ intentionally not handled here.
 
 The driver polls `TOPSTATUS` (register `0x1e`, SPMI slave ID 4) over the AP
 PMIF SWINF2 channel every 25 ms, debounces over 2 samples and reports through
-evdev. It never writes a PMIC register; the only write is the AP-side
-`SWINF2_VLD_CLR` acknowledge.
+evdev. Beryl boots with both power interrupts enabled (`0x90f = 0x09`).
+Reading the level does not acknowledge them. On each raw power transition
+and at the first poll, the driver reads `PSC_TOP_INT_STATUS0` (`0x91b`) and
+writes back only the pending power bits (0 for press, 3 for release).
+This register is write-one-to-clear. Never use a read-modify-write helper
+here. An idle check once per second catches missed taps and retries failed
+transfers. The driver leaves interrupt enables and long-press reset settings
+alone. See [the physical key tests](../../docs/BERYL_SCREEN_RESET.md).
 
 PMIF access goes through the shared `beryl_pmif` module
 (`drivers/beryl_pmif/`), which owns the single ioremap of `0x1c804000` and the

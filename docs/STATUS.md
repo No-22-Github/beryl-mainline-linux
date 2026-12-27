@@ -1,4 +1,4 @@
-# beryl 功能状态（2026-12-23）
+# beryl 功能状态（2026-12-27）
 
 > 基线：mainline Linux `7.4.0-rc6` + Debian 13 (Trixie) ARM64。
 > 本文件记录**在真机上验证过**的能力；`docs/ROADMAP.md` 是后续计划，
@@ -41,8 +41,9 @@ LK handover + `simpledrm` 仍是回退路径。
 | 看门狗 / zram / NTP | ✅ | systemd 持有 `/dev/watchdog0`，15 s；zram0 zstd；timesyncd |
 | 控制台显示 | ✅ | KMS route 2 DSC：`mediatek-drm` + `mediatekdrmfb`，1080×2400@60，DSC 8bpp（OVL0→DSC0→DSI0）；`simpledrm` 仍注册为 fb1 作为回退 |
 | KMS/DRM (OVL0→DSC0→DSI0) | ✅ | `card0-DSI-1` connected/enabled；OVL0 4 层、DSC0 encoder、DSI0 burst 模式；fixed-clock 桩、无 IOMMU/CMDQ；详见 §3.2 |
-| 硬件背光 / 亮度 | ⚠️ | DCS `0x51/0x53`；KMS 下由 panel 驱动直接发 DCS，handover 模式仍可用；`/sys/class/backlight/o17-38-0c-0a`（0..4095，最小 16）；短时唤醒成功，#108 长时间真关屏有复位风险 |
+| 硬件背光 / 亮度 | ⚠️ | DCS `0x51/0x53`；KMS 下由 panel 驱动直接发 DCS，handover 模式仍可用；`/sys/class/backlight/o17-38-0c-0a`（0..4095，最小 16）；更新 mt6363_keys 后测试见[息屏记录](BERYL_SCREEN_RESET.md) |
 | Orbital | ✅ | `linuxfb` + `QT_QUICK_BACKEND=software`，KMS `mediatekdrmfb`；触摸和软键盘可用；**触摸亮屏**（Settings → Wake on touch，`display/wakeOnTouch`）；横屏场景旋转（`beryl-screen orbital landscape`）；DPMS 不可用（fbdev 客户端没有 DRM master），screen off 走 backlight |
+| Pulsar 完整停流 | ✅ | #109 的 EGLFS/DRM master 路径，DPMS Off 时 CRTC inactive，OVL 和 GPU 中断不再增长，面板 reset、VCI 和 LED 使能拉低。未验证 Denial。 |
 | 软件关屏 | ✅ | `beryl-screen off/on/orbital`；有背光时用 `bl_power` / Orbital 的 screen off 做真 DCS 关屏；Orbital 息屏后触摸/电源键短按唤醒，长按电源键关机 |
 | 传感器（加速度/陀螺/磁力/罗盘/光感） | ✅ | `beryl_scp_transport` + `beryl_sensorhub` 开机自动加载，attach LK 预载的 RV55 `scp.img`（SMC `0xc2000528/op3` + mbox3 direct IPI），枚举出 27 个传感器：ST `lsm6dsvq` 加速度/陀螺仪、QST `qmc6308` 磁力计（自动下发 `CONFIG_CMD` `boardid1=3` 软铁矩阵）+ 倾斜补偿指南针、SI `sip1328_als` 环境光；sysfs 读数、IIO triggered buffer、`iio-sensor-proxy`（Accel/ALS/Compass）均冷启动实测通过；内置 `beryl-sensors` 20 Hz 终端水平仪/指南针 HUD |
 | SD / TF 卡槽 | ✅ | `mmc@11240000`（主线 `mediatek,mt8183-mmc`）+ `mt6369_sdcard.ko`（PMIF 驱动 MT6369 `VMCH` 3.3 V / `VMC` 3.3 V↔1.8 V）+ 192 MHz `msdcpll_d2` 时钟桩 + GPIO14 CD；实测 58.2 GiB SDXC 以 UHS-I SDR104（192 MHz，4-bit，1.8 V）识别，128 MiB 连续读取与挂载零错误 |
@@ -123,7 +124,7 @@ PPS 通过 mainline `drm_dsc_pps_payload_pack()` 生成，与 vendor 89 字节
 | 蜂窝（Modem/SIM/通话/数据） | ❌ | md1img + remoteproc/rpmsg/CCCI，工程量很大 |
 | 指纹 | ❌ | 未移植 |
 | SD 卡 | ✅ | `mmc@11240000` 适配主线 `mediatek,mt8183-mmc` + `mt6369_sdcard.ko`（VMCH/VMC）+ 192 MHz 时钟桩；实测 UHS-I SDR104 (192 MHz, 4-bit, 1.8 V) 挂载读写零错误 |
-| Suspend / CPU idle | ❌ | 缺 PSCI idle + PMIC + 时钟/pinctrl 配合 |
+| Suspend / CPU idle | 🚧 | #109 可见 psci_idle，CPU0 的 WFI、cpuoff_l、system_bus 有进入记录。未验证整机 suspend 及可靠唤醒。 |
 
 ## 5. 代码与镜像对应
 

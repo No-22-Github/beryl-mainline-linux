@@ -23,17 +23,14 @@
  *                                           CHRDET_DEB   bit 2   (unused)
  *                                           HOMEKEY_DEB  bit 3   (volume-up)
  *                                           HOMEKEY2_DEB bit 4   (unused/alt)
- *   PSC_TOP_INT_STATUS0 = 0x91b             bits 0/1/2 = PWRKEY/HOMEKEY/
- *                                           HOMEKEY2 event latches (W1C)
+ *   PSC_TOP_INT_STATUS0 = 0x91b             bits 0/3 = PWRKEY press/release (W1C)
  *   PSC press/release IRQs (vendor)        48/49, 51/52 through the MT6363
  *                                           interrupt controller; unusable
  *                                           until a mainline MT6363 MFD/SPMI
  *                                           exists.  Polling is used instead.
  *
- * The driver never writes a PMIC register.  The only write is the AP-side
- * PMIF SWINF2_VLD_CLR acknowledge after a successful read, exactly like the
- * mt6685_rtc driver.  No W1C clear of the PMIC status is required because
- * TOPSTATUS is a level register and the PSC latches are left untouched.
+ * TOPSTATUS is independent of the latched PSC events. Beryl boots with both
+ * power IRQs enabled. Acknowledge only these two bits while polling.
  *
  * PMIF sharing: all four users (wmt_drv, mt6685_rtc, mt6369_vtp and this
  * module) now go through drivers/beryl_pmif, which owns the only SWINF2
@@ -61,6 +58,9 @@
 #define MT6363_SID			0x04
 #define MT6363_TOPSTATUS		0x1e
 
+#define MT6363_PSC_TOP_INT_STATUS0	0x91b
+#define MT6363_PWRKEY_EVENTS		(BIT(0) | BIT(3))
+
 /* Active-low status bits in MT6363_TOPSTATUS. */
 #define MT6363_TOPSTATUS_PWRKEY_BIT	1
 #define MT6363_TOPSTATUS_HOMEKEY_BIT	3
@@ -78,6 +78,7 @@ struct mt6363_keys {
 	struct delayed_work poll_work;
 	struct mt6363_key power;
 	struct mt6363_key home;
+	unsigned long next_ack;
 	u8 raw_last;
 	bool raw_valid;
 	unsigned int busy_polls;
@@ -145,6 +146,37 @@ static void mt6363_report(struct mt6363_keys *keys, struct mt6363_key *key,
 	pr_info(DRV_NAME ": %s %s\n", key->name, pressed ? "pressed" : "released");
 }
 
+/*
+ * Catch even sub-debounce taps and events left pending before probe.
+ * Check on each raw power edge and once a second while idle. Failed
+ * transfers are retried on the next check, independently of evdev.
+ */
+static void mt6363_ack_power(struct mt6363_keys *keys)
+{
+	u8 pending;
+	int ret;
+
+	keys->next_ack = jiffies + HZ;
+	ret = beryl_pmif_read8(MT6363_SID, MT6363_PSC_TOP_INT_STATUS0, &pending);
+	if (ret)
+		goto failed;
+
+	pending &= MT6363_PWRKEY_EVENTS;
+	if (!pending)
+		return;
+
+	/* W1C: a read-modify-write could discard unrelated PSC events. */
+	ret = beryl_pmif_write8(MT6363_SID, MT6363_PSC_TOP_INT_STATUS0, pending);
+	if (ret)
+		goto failed;
+
+	pr_info_ratelimited(DRV_NAME ": acknowledged power events %#x\n", pending);
+	return;
+
+failed:
+	pr_warn_ratelimited(DRV_NAME ": power event ack failed (%d)\n", ret);
+}
+
 static void mt6363_poll(struct work_struct *work)
 {
 	struct mt6363_keys *keys =
@@ -160,6 +192,10 @@ static void mt6363_poll(struct work_struct *work)
 
 		keys->busy_streak = 0;
 		last_status = status;
+
+		if (((status ^ keys->raw_last) & pwr_mask) ||
+		    time_after_eq(jiffies, keys->next_ack))
+			mt6363_ack_power(keys);
 
 		if (!keys->raw_valid || status != keys->raw_last) {
 			keys->raw_last = status;
@@ -277,6 +313,7 @@ static int __init mt6363_keys_init(void)
 	INIT_DELAYED_WORK(&keys->poll_work, mt6363_poll);
 	keys->raw_last = status;
 	keys->raw_valid = true;
+	keys->next_ack = jiffies;
 	last_status = status;
 
 	pr_info(DRV_NAME ": MT6363 SID %u TOPSTATUS 0x%02x = 0x%02x "

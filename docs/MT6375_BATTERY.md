@@ -14,6 +14,14 @@ It provides:
 | `/sys/class/power_supply/battery` | `status`, `capacity`, `voltage_now`, `current_now`, `temp`, `online`, `present`, `health`, `technology` |
 | `/sys/devices/platform/mt6375-battery/charge_enable` | switch-style charge control: `0` = stop charging, `1` = resume |
 
+## USB input power (patch 0047)
+
+Read `/sys/class/power_supply/battery/device/input_power_uw` for the product of
+CHGVIN in mV and IBUS in mA. Both samples come from the same ADC sweep,
+cached for one second. A timeout or failed conversion on either channel
+returns an error. The measurement includes charging and conversion losses.
+Compare modes under the same USB and charging conditions.
+
 ## Charging status (patch 0044)
 
 On kernel #107 the reported status alternated between `Charging` and `Full`
