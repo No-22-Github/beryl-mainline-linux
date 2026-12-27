@@ -16,7 +16,8 @@
 # Requires: Docker (arm64) and prebuilt/modules/*.ko built against the kernel.
 #
 # Usage: rootfs/debian13/build_debian.sh
-# Env:   INCLUDE_DIAGNOSTICS=1  include manual display recovery tool
+# Env:   GPU=auto|0     include available PowerVR assets or omit the GPU stack
+#        INCLUDE_DIAGNOSTICS=1  include manual display recovery tool
 #        FS=ext4|btrfs  image filesystem (default ext4)
 #        SIZE=...       initial image size; grows online to the full partition
 set -euo pipefail
@@ -27,6 +28,11 @@ OUT="$REPO/prebuilt"
 BASE="$OUT/rootfs-build"
 TAR="$BASE/debian-base.tar"
 FS=${FS:-ext4}
+GPU=${GPU:-auto}
+case "$GPU" in
+    auto|0) ;;
+    *) echo "GPU must be auto or 0" >&2; exit 1 ;;
+esac
 INCLUDE_DIAGNOSTICS=${INCLUDE_DIAGNOSTICS:-0}
 case "$INCLUDE_DIAGNOSTICS" in
     0|1) ;;
@@ -109,6 +115,8 @@ docker run --rm --platform linux/arm64 \
     -v "$OUT/docker-cli":/docker-cli:ro \
     -v "$OUT/buffyboard":/buffyboard:ro \
     -v "$OUT/tools-arm64":/tools-arm64:ro \
+    -v "$HERE/gpu":/gpu:ro \
+    -e "GPU=$GPU" \
     -v "$OUT/hybris":/hybris:ro \
     -v "$KDIR_VOL":/kern:ro \
     -e "SSH_PUBKEY=$SSH_PUBKEY" \
@@ -135,8 +143,7 @@ chmod 755 /tmp/rootfs/usr/local/sbin/beryl-resize \
     /tmp/rootfs/usr/local/sbin/beryl-wifi-screen \
     /tmp/rootfs/usr/local/sbin/beryl-screen /tmp/rootfs/usr/local/sbin/beryl-usb-gadget \
     /tmp/rootfs/usr/local/sbin/beryl-update-issue \
-    /tmp/rootfs/usr/local/sbin/beryl-osk /tmp/rootfs/usr/local/sbin/beryl-mount-android-blobs \
-    /tmp/rootfs/usr/local/bin/beryl-denial
+    /tmp/rootfs/usr/local/sbin/beryl-osk
 if [ "$INCLUDE_DIAGNOSTICS" = 1 ]; then
     install -m755 /diagnostics/beryl-display-reset /tmp/rootfs/usr/local/sbin/
 fi
@@ -152,31 +159,37 @@ install -m755 /buffyboard/buffyboard /tmp/rootfs/usr/local/bin/buffyboard
 install -m755 /buffyboard/beryl-osk-trigger /tmp/rootfs/usr/local/sbin/beryl-osk-trigger
 # Real-time sensor HUD (bubble level + compass + IMU/ALS) and GPU tools.
 install -m755 /tools-arm64/beryl-sensors /tmp/rootfs/usr/local/bin/beryl-sensors
-if [ -f /hybris/hybris-arm64.tar.gz ]; then
-    tar -C /tmp/rootfs -xzf /hybris/hybris-arm64.tar.gz
-fi
-for so in libvulkan_beryl_pvr.so libberyl_kms_gbm.so; do
-    [ -f "/hybris/$so" ] && install -m755 "/hybris/$so" "/tmp/rootfs/opt/hybris/lib/$so"
-done
-if [ -x /hybris/denial/deniald ]; then
-    dst=/tmp/rootfs/opt/beryl-denial
-    layers="$dst/share/vulkan/implicit_layer.d"
-    install -d "$layers"
-    install -m755 /hybris/denial/deniald "$dst/"
-    install -m755 /hybris/denial/libVkLayer_window_system_integration.so "$layers/"
-    install -m644 /hybris/denial/beryl-wsi.json "$layers/"
-    install -m644 /hybris/denial/*LICENSE "$dst/"
-    apps=/tmp/rootfs/usr/lib/denial-apps
-    if [ -x "$apps/settings" ]; then
-        if [ ! -e "$apps/settings.real" ]; then
-            mv "$apps/settings" "$apps/settings.real"
-        fi
-        install -m755 /overlay-usr/local/bin/beryl-denial-settings "$apps/settings"
+if [ "$GPU" != 0 ]; then
+    cp -a /gpu/. /tmp/rootfs/
+    chown -R root:root /tmp/rootfs/opt/beryl-gpu
+    chmod 755 /tmp/rootfs/usr/local/bin/{beryl-denial,beryl-denial-settings,beryl-gpu-run} \
+        /tmp/rootfs/usr/local/sbin/beryl-mount-android-blobs
+    if [ -f /hybris/hybris-arm64.tar.gz ]; then
+        tar -C /tmp/rootfs -xzf /hybris/hybris-arm64.tar.gz
     fi
+    for so in libvulkan_beryl_pvr.so libberyl_kms_gbm.so; do
+        [ -f "/hybris/$so" ] && install -m755 "/hybris/$so" "/tmp/rootfs/opt/hybris/lib/$so"
+    done
+    if [ -x /hybris/denial/deniald ]; then
+        dst=/tmp/rootfs/opt/beryl-denial
+        layers="$dst/share/vulkan/implicit_layer.d"
+        install -d "$layers"
+        install -m755 /hybris/denial/deniald "$dst/"
+        install -m755 /hybris/denial/libVkLayer_window_system_integration.so "$layers/"
+        install -m644 /hybris/denial/beryl-wsi.json "$layers/"
+        install -m644 /hybris/denial/*LICENSE "$dst/"
+        apps=/tmp/rootfs/usr/lib/denial-apps
+        if [ -x "$apps/settings" ]; then
+            if [ ! -e "$apps/settings.real" ]; then
+                mv "$apps/settings" "$apps/settings.real"
+            fi
+            install -m755 /gpu/usr/local/bin/beryl-denial-settings "$apps/settings"
+        fi
+    fi
+    for t in beryl-gears beryl-vulkan-info; do
+        [ -f "/tools-arm64/$t" ] && install -m755 "/tools-arm64/$t" "/tmp/rootfs/usr/local/bin/$t"
+    done
 fi
-for t in beryl-gears beryl-vulkan-info; do
-    [ -f "/tools-arm64/$t" ] && install -m755 "/tools-arm64/$t" "/tmp/rootfs/usr/local/bin/$t"
-done
 
 # Docker leaves /.dockerenv in the exported filesystem.  systemd would then
 # detect the phone as a "docker" container: it generates console-getty (which
@@ -190,7 +203,7 @@ cp -f /firmware/WIFI_NVRAM.bin /tmp/rootfs/vendor/firmware/WIFI_NVRAM.bin
 if [ -f /firmware/WIFI_CUSTOM.bin ]; then
     cp -f /firmware/WIFI_CUSTOM.bin /tmp/rootfs/vendor/firmware/
 fi
-if [ -f /firmware/powervr/rgx.fw ]; then
+if [ "$GPU" != 0 ] && [ -f /firmware/powervr/rgx.fw ]; then
     mkdir -p /tmp/rootfs/lib/firmware
     cp -f /firmware/powervr/rgx.fw /firmware/powervr/rgx.sh /tmp/rootfs/lib/firmware/
     ln -sf rgx.fw /tmp/rootfs/lib/firmware/rgx.fw.35.3.408.101
@@ -205,7 +218,7 @@ SYSTEMD_OFFLINE=1 chroot /tmp/rootfs /bin/systemctl enable \
     NetworkManager.service ssh.service docker.service containerd.service \
     systemd-timesyncd.service beryl-usb-gadget.service beryl-hwclock.service \
     beryl-resize.service beryl-udhcpd.service beryl-issue.service \
-    beryl-android-blobs.service beryl-wifi-screen.service \
+    beryl-wifi-screen.service \
     buffyboard.service beryl-osk-trigger.service >/dev/null
 SYSTEMD_OFFLINE=1 chroot /tmp/rootfs /bin/systemctl set-default multi-user.target >/dev/null
 # console-getty and getty@tty1 share the same VT; keep only the tty1 getty.

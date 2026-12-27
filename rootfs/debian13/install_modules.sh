@@ -14,10 +14,10 @@ modules=(
     beryl_scp_transport beryl_sensorhub
     btif_drv mtk_wifi_shim wmt_drv wmt_chrdev_wifi wlan_drv_gen4m_6855
 )
-if [[ -f $src/pvrsrvkm_mt6855.ko ]]; then
+if [[ ${GPU:-auto} != 0 && -f $src/pvrsrvkm_mt6855.ko ]]; then
     modules+=(pvrsrvkm_mt6855)
 else
-    echo "PowerVR module absent, skipping GPU autoload" >&2
+    echo "PowerVR disabled or module absent, skipping GPU autoload" >&2
     rm -f "$root/etc/modules-load.d/beryl-gpu.conf"
 fi
 

@@ -1,5 +1,5 @@
 [Unit]
-Description=Mount read-only Android GPU/Bionic libraries from super partition
+Description=Prepare read-only PowerVR libraries for GPU clients
 After=local-fs.target
 ConditionPathExists=/dev/disk/by-partlabel/super
 
@@ -7,6 +7,3 @@ ConditionPathExists=/dev/disk/by-partlabel/super
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/local/sbin/beryl-mount-android-blobs
-
-[Install]
-WantedBy=multi-user.target

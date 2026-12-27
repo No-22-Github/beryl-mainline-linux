@@ -5,7 +5,9 @@ mkdir -p "$XDG_RUNTIME_DIR"
 chmod 700 "$XDG_RUNTIME_DIR"
 export NODEVICE_SELECT=1
 export LD_PRELOAD=/opt/hybris/lib/libberyl_kms_gbm.so
-export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/beryl_pvr_icd.aarch64.json:/usr/share/vulkan/icd.d/lvp_icd.json
+icd=/opt/beryl-gpu/beryl_pvr_icd.aarch64.json
+[[ -r $icd ]] || icd=/usr/share/vulkan/icd.d/beryl_pvr_icd.aarch64.json
+export VK_ICD_FILENAMES=$icd:/usr/share/vulkan/icd.d/lvp_icd.json
 export GALLIUM_DRIVER=zink
 export DENIAL_RENDER_AHEAD=0
 export DENIAL_SHELL_PROFILE=mobile
@@ -17,7 +19,7 @@ render_args=()
 if [[ -x /opt/beryl-denial/deniald ]]; then
   compositor=/opt/beryl-denial/deniald
   export XDG_DATA_DIRS="/opt/beryl-denial/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
-  export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/beryl_pvr_icd.aarch64.json
+  export VK_ICD_FILENAMES=$icd
   export DENIAL_STAGECRAFT_RENDER_NODE=/dev/dri/renderD128
   export DENIAL_GRAPHICS_FROST=1 DENIAL_NO_BACKDROP_SAMPLES=1
   export DENIAL_RENDER_AHEAD=1 DENIAL_PLANES=0 DENIAL_NO_PREDECESSOR=1

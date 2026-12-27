@@ -1,0 +1,13 @@
+#!/bin/bash
+# Run one trusted GPU diagnostic with the same read-only views as the desktop.
+set -euo pipefail
+if (( EUID != 0 || $# == 0 )); then
+    echo "Usage (as root): beryl-gpu-run COMMAND [ARG ...]" >&2
+    exit 2
+fi
+systemctl start beryl-android-blobs.service
+args=(--setenv=VK_ICD_FILENAMES=/opt/beryl-gpu/beryl_pvr_icd.aarch64.json)
+while IFS= read -r line; do
+    if [[ $line == BindReadOnlyPaths=* ]]; then args+=("--property=$line"); fi
+done </etc/systemd/system/beryl-denial.service.d/10-beryl-libs.conf
+exec systemd-run --quiet --pipe --wait --collect --same-dir "${args[@]}" -- "$@"

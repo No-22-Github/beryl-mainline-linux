@@ -77,6 +77,11 @@ scripts/check_patch_series.sh    # optional: apply + build every patch alone
 the patches cumulatively and (by default) compiles after each one; it restores
 the prepared tree afterwards. Use `BUILD=0` for a fast apply-only check.
 
+The optional GPU overlay is `rootfs/debian13/gpu/`. Set `GPU=0` for a console
+image without PowerVR or Android mounts. GPU clients pull in the static
+`beryl-android-blobs.service` on demand. Use `beryl-gpu-run beryl-vulkan-info`
+as root for diagnostics. Do not enable the mount service globally.
+
 The MT6375 battery/charger is built into the kernel (`kernel/patches/0025`,
 `CONFIG_BATTERY_MT6375_BERYL=y`); patch `0040` adds the shared `mt6375_pmu`
 0x34 mutex used by the battery and TCPC drivers. There is no battery module to

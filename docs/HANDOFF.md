@@ -5,6 +5,22 @@
 > rootfs 模块按 [清单](../rootfs/debian13/install_modules.sh) 安装。
 > 手动显示恢复工具移至 `tools/diagnostics/`，构建时设置 `INCLUDE_DIAGNOSTICS=1` 可装回原路径。
 
+## #110 实机更新（2026-12-27）
+
+仅刷入 `boot_a`，保留原有 KMS DTB、initramfs 和 Btrfs userdata。
+通过 USB SSH 更新用户态。三次启动均命中 LK framebuffer 和 UFS 兼容逻辑。
+两次显式执行 systemctl reboot 后 LK 均标记 AP_WDT，前一轮 journal 已进入
+systemd-shutdown，console-ramoops 最后一行是 `reboot: Restarting system`。
+未见 panic 堆栈，不能单凭 LK 字段判断发生内核崩溃。
+
+Pulsar 默认启动。已验证独立挂载命名空间内加载 libmpvr、Vulkan 创建设备、
+临时切换 Denial 并恢复 Pulsar。Zink 仍警告缺少 fillModeNonSolid。
+注入短按及触摸，验证 DPMS Off、Wi-Fi 省电、触摸仅唤醒。单独切换 bl_power
+也会联动 Wi-Fi，停止服务可释放省电。充电未关闭。未做长时间待机测试。
+完整 rootfs 的 GPU Btrfs 与无 GPU ext4 两种组合仅检查镜像，没有刷 userdata。
+
+## 以下为早期记录
+
 给下一个会话/agent 的交接文件。当前 **60 Hz DSC KMS 已经在真机上跑通**，
 并且显示代码已完成三轮整理/主线化（DSC 数据表 → `dsi->dsc`/标准 PPS →
 `drm_dsc_config` 贯通到 encoder、route 1 死代码清理、逐补丁检查脚本）。

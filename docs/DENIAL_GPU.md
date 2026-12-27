@@ -2,6 +2,32 @@
 
 桌面使用 PowerVR BXM-8-256、DDK 25.1 和 Vulkan 1.3.303。保留 Debian 包的 Flutter 引擎、界面和设置程序。Denial 合成器和 Wayland Vulkan WSI 的源码版本锁定在 `drivers/denial/build.sh`。
 
+## GPU 隔离与启动
+
+`rootfs/debian13/gpu/` 是单独的文件树。默认 `GPU=auto` 沿用本机已有的
+PowerVR 产物。构建基础控制台镜像可设 `GPU=0`，排除 DDK 模块、GPU 固件、
+libhybris、ICD、挂载服务和 Denial 启动器。Wi-Fi 仍需原厂固件与校准数据。
+
+`beryl-android-blobs.service` 不再由 multi-user.target 拉起。Pulsar 的
+`packaging/beryl/pvr.conf` 和 Denial 的 `10-beryl-libs.conf` 依赖此服务。
+服务将原厂 system、vendor 和运行时 APEX 只读挂在权限 0700 的
+`/run/beryl-gpu` 下，首次使用后保留至关机。APEX 文件按来源 SHA-256 缓存。
+systemd 只在 GPU 客户端的挂载命名空间映射以下路径：
+
+- `/system/lib64`
+- `/vendor/lib64`
+- `/apex/com.android.runtime/lib64/bionic`
+
+宿主上可有同名空目录。ICD 清单位于 `/opt/beryl-gpu/`，启动器显式设置
+`VK_ICD_FILENAMES`。root 可运行 `beryl-gpu-run beryl-vulkan-info`。
+该命令用临时 systemd 服务执行指定程序，程序具有 root 权限。
+用 `findmnt -N "$(systemctl show -p MainPID --value pulsar)"` 可检查客户端挂载。
+
+已有设备升级时需同步更新 GPU 文件树和 Pulsar 的 `run`、`pvr.conf`。
+先备份现有配置，取消旧服务的开机启用链接，移走旧全局 ICD、profile.d 环境文件
+及指向旧挂载点的符号链接，重启清除旧挂载。保留 `/vendor/firmware`。
+下方的 Denial 部署脚本仅更新应用和兼容库，不能单独完成这次迁移。
+
 ## 构建与部署
 
 在已有 Android 头文件、libhybris 源码和 DDK 的环境中，从仓库根目录执行

@@ -9,7 +9,7 @@ layers="$stage/share/vulkan/implicit_layer.d"
 mkdir -p "$layers"
 cp prebuilt/hybris/denial/{beryl-wsi.json,libVkLayer_window_system_integration.so} "$layers/"
 cp prebuilt/hybris/denial/{deniald,*LICENSE} prebuilt/hybris/{libberyl_kms_gbm,libvulkan_beryl_pvr}.so \
-    rootfs/debian13/usr/local/bin/beryl-denial{,-settings} rootfs/debian13/etc/powervr.ini "$stage/"
+    rootfs/debian13/gpu/usr/local/bin/beryl-denial{,-settings} rootfs/debian13/gpu/etc/powervr.ini "$stage/"
 tar -xzOf prebuilt/hybris/hybris-arm64.tar.gz opt/hybris/lib/libhybris/linker/q.so >"$stage/q.so"
 chmod 755 "$stage" "$stage"/beryl-denial* "$stage"/deniald "$stage"/*.so
 cat >"$stage/20-beryl-gpu.conf" <<'CONF'

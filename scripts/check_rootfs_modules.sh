@@ -15,6 +15,7 @@ touch /tmp/input/scp_probe.ko /tmp/input/scp_release.ko
 stage() {
     mkdir -p "$1/etc"
     cp -r /board/etc/modules-load.d "$1/etc/"
+    cp /board/gpu/etc/modules-load.d/beryl-gpu.conf "$1/etc/modules-load.d/"
     bash /board/install_modules.sh "$1" /tmp/input /kern/linux
 }
 stage /tmp/full
@@ -34,6 +35,9 @@ for dep in beryl_pmif mtk_wifi_shim btif_drv wmt_drv wmt_chrdev_wifi wlan_drv_ge
     [[ $wifi == *"/$dep.ko"* ]]
 done
 [[ $wifi == *nvram=WIFI_NVRAM.bin* ]]
+GPU=0 stage /tmp/disabled
+[[ ! -e /tmp/disabled/lib/modules/$release/extra/pvrsrvkm_mt6855.ko ]]
+[[ ! -e /tmp/disabled/etc/modules-load.d/beryl-gpu.conf ]]
 rm -f /tmp/input/pvrsrvkm_mt6855.ko
 stage /tmp/base
 [[ ! -e /tmp/base/etc/modules-load.d/beryl-gpu.conf ]]

@@ -157,6 +157,12 @@ release in the build volume and consistent vermagic. Rebuild modules after
 kernel changes even when the release string stays the same. Only the deployed
 Wi-Fi filename `wlan_drv_gen4m_6855.ko` goes into the image.
 
+The default `GPU=auto` includes available PowerVR assets. For a console
+image without the PowerVR driver, Android library mounts or libhybris, use
+`GPU=0 FS=btrfs rootfs/debian13/build_debian.sh`. Both profiles retain
+Wi-Fi firmware. [GPU clients](docs/DENIAL_GPU.md) request their own read-only
+mounts. As root, use `beryl-gpu-run beryl-vulkan-info` for a device probe.
+
 The manual [display recovery tool](tools/diagnostics/beryl-display-reset)
 writes hardware registers directly. Set `INCLUDE_DIAGNOSTICS=1` when running
 `build_debian.sh` to install it at `/usr/local/sbin/beryl-display-reset`.
