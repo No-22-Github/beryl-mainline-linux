@@ -20,7 +20,12 @@ Read `/sys/class/power_supply/battery/device/input_power_uw` for the product of
 CHGVIN in mV and IBUS in mA. Both samples come from the same ADC sweep,
 cached for one second. A timeout or failed conversion on either channel
 returns an error. The measurement includes charging and conversion losses.
-Compare modes under the same USB and charging conditions.
+Compare modes under the same USB and charging conditions. The helper below
+only reads state and reports the change in scanout and GPU interrupt counts.
+
+```sh
+ssh root@172.16.42.1 python3 - -n 20 < tools/beryl-screen-power.py
+```
 
 ## Charging status (patch 0044)
 

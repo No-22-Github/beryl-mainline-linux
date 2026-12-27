@@ -67,6 +67,14 @@ ssh root@172.16.42.1 'python3 -' < tools/beryl-reset-log.py
 和 [PMIC 中断处理](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/beryl-u-oss/drivers/mfd/mtk-spmi-pmic.c)。
 这里只认领 PWRKEY 和 PWRKEY_R，未接管全局中断控制器。
 
+复查时加 `--keys`。每轮启动显示最近 8 条相关内核日志，时间是该轮开机后的秒数。
+同一轮的命令行记录的是进入这一轮的原因，分析按键后的复位应看**下一轮**的原因。
+日志受限速和断电落盘影响，缺行不能单独证明未清除。
+
+```sh
+ssh root@172.16.42.1 python3 - --keys < tools/beryl-reset-log.py
+```
+
 同一进程（PID 3058）从 245.96 秒熄屏到 381.91 秒亮屏，约 136 秒。
 第三次实体短按再次确认 `0x01` 和 `0x08`，用户确认亮屏正常。
 389.17 秒回读 `0x91b=0`。手机已更新 `extra/mt6363_keys.ko`，
@@ -153,7 +161,47 @@ EGLFS 窗口隐藏时不接收 Qt 触摸，使用 FT3519 的 evdev 设备监听
 reset、vci、led-en 为低，MIPI TX PLL 的时钟引用归零。面板休眠时
 OVL 两轮分别增长 2794 和 2791。停流平均少 0.242 W（约 28%）。
 
-以上为短时间 USB 输入测量，
+`tools/beryl-screen-power.py` 可只读复测。以上为短时间 USB 输入测量，
 未覆盖电池供电、长时间待机或同条件原厂 Android。DISP 和 MM_INFRA
 在 genpd 仍为 on，部分时钟是 fixed-clock，引用归零不能证明物理门控。
 按键仍靠 PMIF 轮询，未启用整机 suspend。
+
+### 唤醒手势隔离
+
+初版只增加第二个 evdev 读取者，Qt 仍会收到唤醒触摸，导致卡片变化。
+最终版在 DPMS 息屏前用 `EVIOCGRAB` 独占 FT3519，首个新触点触发
+亮屏。用 `EVIOCGMTSLOTS` 确认所有手指离开后再释放。实体键亮屏且没有
+在按的触点时立即释放。独立 evdev 读取者在双指唤醒、移动、依次抬起期间
+收到 0 个事件，下次点击收到 6 个事件。用户确认第一次触摸只亮屏。
+
+手机上使用 `/etc/systemd/system/pulsar.service.d/dpms.conf` 和
+`/var/lib/pulsar/.config/Pulsar/Display.ini`，后者在 `[display]` 下设
+`screenOffMethod=dpms`。Pulsar 仓库的 `packaging/beryl/dpms.conf.example`
+提供环境配置。回退时移除 DPMS 覆盖文件，重新加载 systemd 并重启
+Pulsar，可恢复面板休眠。旧程序备份在手机 `/root/beryl-backups/pulsar-before-dpms`。
+
+### Wi-Fi 省电联动
+
+在同一次约 139 秒的 DPMS 息屏中，按关闭、开启、开启、关闭的顺序
+切换 wlan0 power_save，每段 26 个样本。复用上述 USB 条件，充电暂时关闭。
+全程 OVL 和 GPU IRQ 计数保持 49091 和 276725，四段末尾 wlan0 均为 up。
+低延迟模式两段均值 0.617 / 0.596 W，合计平均 0.606 W；省电模式两段
+均值 0.337 / 0.342 W，合计平均 0.340 W，中位数 0.332 W。
+省电时从 Mac 到手机 Wi-Fi 地址的 4 次 ping 均有响应，约 29–94 ms。
+样本不足以说明长时间网络稳定性。
+
+`beryl-wifi-screen.service` 已启用，独立于 Pulsar。每秒检查一次
+DRM DPMS、面板 bl_power 和 wlan0 链路。DPMS Off 或背光休眠且已连接时通过 iw 开启省电，
+息屏期间每 30 秒复查。只恢复自己开启的省电设置。亮屏、断链或服务
+停止后释放，保留 NetworkManager 原有的低延迟默认值。如要一直保持
+低延迟，可执行 `systemctl disable --now beryl-wifi-screen.service`。
+
+联动服务实测为息屏开启省电、停服务关闭、息屏重启服务后开启、
+触摸亮屏后关闭。最终安装版本连续 22 个息屏样本平均 0.327 W，
+中位数 0.317 W，OVL 和 GPU IRQ 增量均为 0。已恢复充电。#109 本轮
+没有 vblank 等待超时，最终 Pulsar 进程没有 page flip 错误。
+
+#110 复测使用系统 Python 模块 `beryl_display` 统一识别 DPMS、背光休眠、亮屏和未知状态。
+软件纯黑帧没有关停面板，继续采用亮屏策略。每秒读取 sysfs 时不再派生 sleep 进程。
+USB 连接下向 PMIC 输入设备注入短按，依次观察到 On/0/off、Off/4/on 和 On/0/off
+（DPMS、bl_power、Wi-Fi power_save）。充电保持开启，没有重测上述绝对功耗。

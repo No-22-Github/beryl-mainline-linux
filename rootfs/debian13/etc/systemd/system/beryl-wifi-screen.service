@@ -1,0 +1,20 @@
+[Unit]
+Description=Beryl Wi-Fi power saving during display sleep
+After=NetworkManager.service
+
+[Service]
+Type=simple
+RuntimeDirectory=beryl-wifi-screen
+ExecStart=/usr/local/sbin/beryl-wifi-screen
+ExecStopPost=/usr/local/sbin/beryl-wifi-screen restore
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_NET_ADMIN
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_NETLINK AF_UNIX AF_INET
+
+[Install]
+WantedBy=multi-user.target

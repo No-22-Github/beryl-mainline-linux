@@ -132,6 +132,7 @@ else
         /tmp/rootfs/etc/fstab
 fi
 chmod 755 /tmp/rootfs/usr/local/sbin/beryl-resize \
+    /tmp/rootfs/usr/local/sbin/beryl-wifi-screen \
     /tmp/rootfs/usr/local/sbin/beryl-screen /tmp/rootfs/usr/local/sbin/beryl-usb-gadget \
     /tmp/rootfs/usr/local/sbin/beryl-update-issue \
     /tmp/rootfs/usr/local/sbin/beryl-osk /tmp/rootfs/usr/local/sbin/beryl-mount-android-blobs \
@@ -204,13 +205,13 @@ SYSTEMD_OFFLINE=1 chroot /tmp/rootfs /bin/systemctl enable \
     NetworkManager.service ssh.service docker.service containerd.service \
     systemd-timesyncd.service beryl-usb-gadget.service beryl-hwclock.service \
     beryl-resize.service beryl-udhcpd.service beryl-issue.service \
-    beryl-android-blobs.service \
+    beryl-android-blobs.service beryl-wifi-screen.service \
     buffyboard.service beryl-osk-trigger.service >/dev/null
 SYSTEMD_OFFLINE=1 chroot /tmp/rootfs /bin/systemctl set-default multi-user.target >/dev/null
 # console-getty and getty@tty1 share the same VT; keep only the tty1 getty.
 SYSTEMD_OFFLINE=1 chroot /tmp/rootfs /bin/systemctl mask console-getty.service >/dev/null
 SYSTEMD_OFFLINE=1 chroot /tmp/rootfs /bin/systemctl is-enabled \
-    NetworkManager.service docker.service ssh.service beryl-resize.service
+    NetworkManager.service docker.service ssh.service beryl-resize.service beryl-wifi-screen.service
 
 echo "--- misc system configuration"
 echo "Asia/Shanghai" > /tmp/rootfs/etc/timezone

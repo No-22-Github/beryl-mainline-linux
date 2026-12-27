@@ -1,0 +1,60 @@
+#!/usr/bin/python3
+"""Apply temporary Wi-Fi power saving while the panel sleeps."""
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+from beryl_display import display_state, read_state
+
+LINK = Path("/sys/class/net/wlan0")
+OWNED = Path("/run/beryl-wifi-screen/active")
+
+
+def iw(*args):
+    return subprocess.run(["iw", "dev", "wlan0", *args], text=True,
+                          stdout=subprocess.PIPE, env={**os.environ, "LC_ALL": "C"})
+
+
+def restore():
+    owner = read_state(OWNED)
+    if owner is None:
+        return True
+    # Never apply an old policy to a replacement interface.
+    if owner == read_state(LINK / "ifindex"):
+        if iw("set", "power_save", "off").returncode:
+            return False
+    OWNED.unlink(missing_ok=True)
+    return True
+
+
+def update(retry):
+    index = read_state(LINK / "ifindex")
+    if (not index or read_state(LINK / "operstate") != "up"
+            or display_state() not in ("dpms", "backlight")):
+        restore()
+        return 0
+    now = time.monotonic()
+    if now < retry:
+        return retry
+    # Leave NetworkManager's persistent profile and pre-existing PS alone.
+    result = iw("get", "power_save")
+    if result.returncode:
+        return now + 5
+    if result.stdout.strip() == "Power save: off":
+        OWNED.write_text(index)
+        if iw("set", "power_save", "on").returncode:
+            restore()
+            return now + 5
+    return now + 30
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["restore"]:
+        sys.exit(0 if restore() else 1)
+    retry = 0
+    # DPMS does not reliably signal changes. No fork or netlink call per tick.
+    while True:
+        retry = update(retry)
+        time.sleep(1)

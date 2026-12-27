@@ -34,6 +34,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--expdb", default="/dev/disk/by-partlabel/expdb")
     parser.add_argument("--count", type=int, default=6)
+    parser.add_argument("--keys", action="store_true",
+                        help="show recent physical power events and PSC acknowledgements per boot")
     args = parser.parse_args()
     if not 1 <= args.count <= 64:
         parser.error("--count must be 1..64")
@@ -51,6 +53,17 @@ def main():
         fields = re.findall(r"(?:bootinfo\.p(?:u|off)reason|PMIC_UVLO)=[\w.-]+", proc.stdout)
         if fields:
             print(boot, *fields)
+        if args.keys:
+            keys = subprocess.run(
+                ["journalctl", "-q", "-b", str(boot), "-k", "-o", "short-monotonic",
+                 "--no-pager", "-n", "8", "--grep=^mt6363_keys: (KEY_POWER |"
+                 "acknowledged power events |power event ack failed)"],
+                capture_output=True, text=True, errors="replace")
+            # With --grep and -n, journalctl may return newest first.
+            events = re.findall(r"^\[\s*([\d.]+)\].*?mt6363_keys: (.+)$",
+                                keys.stdout, re.MULTILINE)
+            for stamp, event in sorted(events, key=lambda row: float(row[0])):
+                print(f"  boot {boot} +{stamp}s {event}")
 
 
 if __name__ == "__main__":
