@@ -1,0 +1,292 @@
+--- a/drivers/power/supply/mt6375_beryl.c
++++ b/drivers/power/supply/mt6375_beryl.c
+@@ -66,6 +66,10 @@
+ 	int retries;
+ 	bool registered;
+ 	bool input_valid;
++	bool profile, tracking, sample_ok;
++	u32 curve[100][4], car;
++	int remaining, fraction, pct;
++	s64 stamp, rest, ui_stamp;
+ };
+ 
+ static struct mt6375_batt *g_batt;
+@@ -199,12 +203,195 @@
+ 		return POWER_SUPPLY_STATUS_DISCHARGING;
+ 	default:
+ 		return POWER_SUPPLY_STATUS_UNKNOWN;
++	}
++}
++
++/* MT6375 BM bank. No changes to FG enable, reset or charging policy. */
++#define FG_STATUS	0x6f
++#define FG_CTRL		0x70
++#define FG_READY	BIT(7)
++#define FG_PRE		BIT(0)
++#define FG_CLEAR	BIT(3)
++#define FG_CAR		0x78
++#define FG_CUR		0xe7
++
++static int bm_read(struct mt6375_batt *b, u8 reg, void *data, u16 len)
++{
++	struct i2c_msg msgs[] = {
++		{ .addr = MT6375_BM_ADDR, .buf = &reg, .len = 1 },
++		{ .addr = MT6375_BM_ADDR, .flags = I2C_M_RD, .buf = data, .len = len },
++	};
++	int ret = i2c_transfer(b->adap, msgs, ARRAY_SIZE(msgs));
++
++	return ret == 2 ? 0 : ret < 0 ? ret : -EIO;
++}
++
++static int bm_ctrl(struct mt6375_batt *b, u8 value)
++{
++	u8 data[] = { FG_CTRL, value };
++	struct i2c_msg msg = { .addr = MT6375_BM_ADDR, .buf = data, .len = 2 };
++	int ret = i2c_transfer(b->adap, &msg, 1);
++
++	return ret == 1 ? 0 : ret < 0 ? ret : -EIO;
++}
++
++static int bm_wait(struct mt6375_batt *b, bool ready)
++{
++	int i, ret;
++	u8 val;
++
++	for (i = 0; i < 20; i++) {
++		ret = bm_read(b, FG_STATUS, &val, 1);
++		if (ret || !!(val & FG_READY) == ready)
++			return ret;
++		usleep_range(200, 400);
++	}
++	return -ETIMEDOUT;
++}
++
++/* b->lock serializes the entire snapshot, including error cleanup. */
++static int bm_sample(struct mt6375_batt *b, u32 *car, int *ma)
++{
++	__le32 charge;
++	__le16 cur;
++	u8 ctrl;
++	int ret, clear, restore;
++
++	ret = bm_read(b, FG_CTRL, &ctrl, 1);
++	if (ret)
++		return ret;
++	ctrl &= ~(FG_PRE | FG_CLEAR);
++	ret = bm_ctrl(b, ctrl | FG_PRE);
++	if (!ret)
++		ret = bm_wait(b, true);
++	if (!ret)
++		ret = bm_read(b, FG_CAR, &charge, sizeof(charge));
++	if (!ret)
++		ret = bm_read(b, FG_CUR, &cur, sizeof(cur));
++	clear = bm_ctrl(b, ctrl | FG_CLEAR);
++	if (!clear)
++		clear = bm_wait(b, false);
++	restore = bm_ctrl(b, ctrl);
++	if (ret || clear || restore)
++		return ret ?: clear ?: restore;
++
++	*car = le32_to_cpu(charge);
++	/* Signed 610.352 uA/count, beryl 5 mOhm shunt, CAR tune 101%. */
++	*ma = div_s64((s16)le16_to_cpu(cur) * 610352LL * 101, 100000000);
++	return 0;
++}
++
++/* battery_id=0 on beryl. TEMPJC is not a cell thermistor. */
++static void fg_profile(struct mt6375_batt *b)
++{
++	struct device_node *np;
++	int i, ret;
++
++	np = of_find_node_by_path("/i2c@11b20000/mt6375@34/mtk-gauge");
++	if (!np)
++		return;
++	ret = of_property_read_u32_array(np, "battery0_profile_t1",
++					 &b->curve[0][0], 400);
++	of_node_put(np);
++	if (ret || b->curve[0][0] || b->curve[99][0] != 51220)
++		return;
++	for (i = 0; i < 100; i++) {
++		u32 *p = b->curve[i];
++
++		if (p[1] < 25000 || p[1] > 46000 || p[2] > 5000 || p[3] > 5000)
++			return;
++		if (i && (p[0] <= b->curve[i - 1][0] || p[1] >= b->curve[i - 1][1]))
++			return;
++	}
++	b->profile = true;
++}
++
++/* Columns in 0.1 mAh, 0.1 mV, 0.1 mOhm (discharge, charge). */
++static int fg_ocv_uah(struct mt6375_batt *b, int mv, int ma)
++{
++	int i, pass, v = mv * 10, used = 0;
++
++	for (pass = 0; pass < 2; pass++) {
++		for (i = 1; i < 99 && v < b->curve[i][1]; i++)
++			;
++		if (!pass) {
++			int r = b->curve[i][ma > 0 ? 3 : 2];
++
++			v -= clamp(ma * r / 1000, -2000, 2000);
++		}
+ 	}
++	{
++		int high = b->curve[i - 1][1], low = b->curve[i][1];
++		int start = b->curve[i - 1][0], end = b->curve[i][0];
++
++		used = start + (high - clamp(v, low, high)) * (end - start) /
++			(high - low);
++	}
++	return (51220 - used) * 100;
+ }
+ 
++#define FG_FULL_UAH 5122000
++
++static void fg_update(struct mt6375_batt *b, int mv)
++{
++	s64 now = ktime_get_boottime_seconds(), delta, dt;
++	int ma, target, step;
++	u32 car;
++
++	b->sample_ok = false;
++	if (!b->profile || mv < 2500 || mv > 4700 || bm_sample(b, &car, &ma))
++		return;
++
++	b->sample_ok = true;
++	b->ibat_ma = ma;
++	target = fg_ocv_uah(b, mv, ma);
++	dt = now - b->stamp;
++	if (!b->tracking) {
++		b->remaining = target;
++		b->tracking = true;
++		b->ui_stamp = now;
++		b->rest = now;
++		b->pct = DIV_ROUND_CLOSEST(target, FG_FULL_UAH / 100);
++	} else {
++		/* Modular subtraction, 85 nAh/count. Retain fractional uAh. */
++		delta = (s64)(s32)(car - b->car) * 8585 + b->fraction;
++		/* Reject counter resets and implausible jumps (>12 A). */
++		if (abs(delta) <= (dt + 1) * 333333334LL) {
++			b->remaining = clamp_t(s64, b->remaining + div_s64(delta, 100000),
++					       0, FG_FULL_UAH);
++			b->fraction = delta % 100000;
++		} else {
++			b->fraction = 0;
++			pr_warn_ratelimited("mt6375: CAR discontinuity, rebasing\n");
++		}
++	}
++
++	/* Slow correction only after sustained low current without USB. */
++	if (!b->input_valid || b->vbus_mv > 4000 || abs(ma) > 80 || dt > 90)
++		b->rest = now;
++	if (now - b->rest >= 300) {
++		b->remaining += clamp(target - b->remaining, -5122, 5122);
++		b->rest = now;
++	}
++	if (b->input_valid && b->vbus_mv > 4000 && mv >= 4300 &&
++	    mt6375_charge_status(b, true) == POWER_SUPPLY_STATUS_FULL)
++		b->remaining = FG_FULL_UAH;
++
++	target = DIV_ROUND_CLOSEST(b->remaining, FG_FULL_UAH / 100);
++	step = min_t(s64, (now - b->ui_stamp) / 20, 100);
++	if (step && b->pct != target) {
++		b->pct += clamp(target - b->pct, -step, step);
++		b->ui_stamp = now;
++	}
++	if (mv <= 3300 && ma <= 0)
++		b->pct = min(b->pct, 1);
++	b->stamp = now;
++	b->car = car;
++}
++
+ static void mt6375_update(struct mt6375_batt *b)
+ {
+-	int v;
++	int v, mv;
+ 
+ 	mutex_lock(&b->lock);
+ 	/* the ADC one-shot takes a few ms; sampling once per second keeps a
+@@ -212,7 +399,7 @@
+ 	if (b->last_update && time_before(jiffies, b->last_update + HZ))
+ 		goto out;
+ 	b->last_update = jiffies;
+-	v = adc_mv(b, ADC_CH_VBAT, 1250);
++	mv = v = adc_mv(b, ADC_CH_VBAT, 1250);
+ 	if (v >= 0)
+ 		b->vbat_mv = v;
+ 	v = adc_mv(b, ADC_CH_CHGVIN, 6250);
+@@ -232,6 +419,7 @@
+ 		if (!mt6375_adc_raw(b, ADC_CH_TEMPJC, PMU_ADC_CH1RPTH + (ADC_CH_TEMPJC - 1) * 2, &raw))
+ 			b->temp_c = (int)raw - 56;
+ 	}
++	fg_update(b, mv);
+ out:
+ 	mutex_unlock(&b->lock);
+ }
+@@ -266,8 +454,13 @@
+ 		val->intval = b->temp_c * 10;
+ 		break;
+ 	case POWER_SUPPLY_PROP_CAPACITY:
+-		val->intval = ocv_to_capacity(b->vbat_mv);
++		val->intval = b->tracking ? b->pct : ocv_to_capacity(b->vbat_mv);
+ 		break;
++	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
++		if (!b->sample_ok)
++			return -ENODATA;
++		val->intval = div_s64((s64)(s32)b->car * 8585, 100000);
++		break;
+ 	case POWER_SUPPLY_PROP_HEALTH:
+ 		val->intval = POWER_SUPPLY_HEALTH_GOOD;
+ 		break;
+@@ -288,6 +481,7 @@
+ 	POWER_SUPPLY_PROP_CURRENT_NOW,
+ 	POWER_SUPPLY_PROP_TEMP,
+ 	POWER_SUPPLY_PROP_CAPACITY,
++	POWER_SUPPLY_PROP_CHARGE_COUNTER,
+ 	POWER_SUPPLY_PROP_HEALTH,
+ 	POWER_SUPPLY_PROP_TECHNOLOGY,
+ };
+@@ -394,6 +588,7 @@
+ 	if (IS_ERR(mt6375_pdev))
+ 		return PTR_ERR(mt6375_pdev);
+ 
++	fg_profile(b);
+ 	cfg.drv_data = b;
+ 	b->psy = power_supply_register(&mt6375_pdev->dev, &mt6375_psy_desc, &cfg);
+ 	if (IS_ERR(b->psy))
+@@ -406,6 +601,8 @@
+ 	b->registered = true;
+ 
+ 	mt6375_update(b);
++	pr_info("mt6375: GM30 profile=%d tracking=%d CAR=%d SOC=%d\n",
++		b->profile, b->tracking, (s32)b->car, b->pct);
+ 	pr_info("mt6375: battery %d mV %d mA %d C, charge_en=%d\n",
+ 		b->vbat_mv, b->ibat_ma, b->temp_c, mt6375_charge_enabled(b));
+ 	return 0;
+@@ -416,10 +613,21 @@
+ 	struct mt6375_batt *b = container_of(work, struct mt6375_batt, work.work);
+ 	int ret;
+ 
+-	ret = mt6375_register(b);
+-	if (!ret)
+-		return;
++	if (b->registered) {
++		int old = b->pct;
+ 
++		mt6375_update(b);
++		if (old != b->pct)
++			power_supply_changed(b->psy);
++	} else {
++		ret = mt6375_register(b);
++		if (ret)
++			goto retry;
++	}
++	schedule_delayed_work(&b->work, 30 * HZ);
++	return;
++retry:
++
+ 	if (b->retries-- > 0) {
+ 		schedule_delayed_work(&b->work, msecs_to_jiffies(500));
+ 		return;

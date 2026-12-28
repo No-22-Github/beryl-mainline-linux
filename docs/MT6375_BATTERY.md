@@ -11,7 +11,7 @@ It provides:
 
 | Interface | Purpose |
 | --- | --- |
-| `/sys/class/power_supply/battery` | `status`, `capacity`, `voltage_now`, `current_now`, `temp`, `online`, `present`, `health`, `technology` |
+| `/sys/class/power_supply/battery` | `status`, `capacity`, `charge_counter`, `voltage_now`, `current_now`, `temp`, `online`, `present`, `health`, `technology` |
 | `/sys/devices/platform/mt6375-battery/charge_enable` | switch-style charge control: `0` = stop charging, `1` = resume |
 
 ## USB input power (patch 0047)
@@ -48,7 +48,7 @@ offset 0x34, bits 3:0) and `CHG_EN` under the shared lock, following the
 | Reserved state or failed status/enable read | Unknown |
 
 This change only affects reporting. It leaves charging limits, termination,
-the charge switch, OTG controls and the voltage-based capacity estimate alone.
+the charge switch, OTG controls and the capacity estimator alone.
 A displayed capacity of 100% can therefore coexist with `Charging`.
 For a read-only check after boot, compare `status`, `online`, `current_now`,
 `voltage_now` and `charge_enable` at intervals longer than the one-second
@@ -146,23 +146,66 @@ ADC (one-shot conversion):
 | 6 | `IBAT` | 2.5 mA |
 | 8 | `TEMPJC` | 1 °C, offset −56 |
 
-## Known limitation: capacity is voltage-derived
+## GM30-style tracking (0049, kernel #111)
 
-`capacity` comes from a single-cell Li-ion open-circuit-voltage table
-(3.45 V → 0 %, 4.30 V → 100 %), **not** from the BM fuel gauge. Consequences:
+The built-in driver reads the live DT's battery0_profile_t1 for battery ID 0.
+At boot it compensates terminal voltage for signed current and interpolates
+the 100-point 25 °C curve (5122 mAh). TEMPJC measures die temperature.
+The actual pack temperature and age remain unknown.
 
-* while the phone sits on USB at the CV voltage it will read ~100 %;
-* error is a few percent versus a real coulomb-counting gauge.
+BM slave 0x1a requires a snapshot. Set PRE in 0x70, wait for 0x6f bit 7,
+read little-endian CAR and current at 0x78 and 0xe7, then clear PRE,
+pulse CLEAR and wait for bit 7 to drop. Direct unlocked reads on this
+phone returned stale values. The signed charge_counter is cumulative µAh
+relative to the hardware origin and may be negative. Use differences
+within a boot. The scale is 85 nAh/count times the DT tune factor 1.01.
+Positive current_now means net charging, even when online and charger
+status alone cannot determine the direction.
 
-Running the real MTK gauge would need the gauge firmware/algorithm
-(`mtk_battery_algo` + NVRAM calibration) which is a much larger port; the OCV
-estimate was chosen deliberately for a first usable result. See
-[`BATTERY_SOC_RESEARCH.md`](BATTERY_SOC_RESEARCH.md) for the full research.
+The driver samples every 30 seconds and on demand with a one-second cache.
+It integrates CAR differences across wrap, rejects implausible steps,
+and limits display changes to one point per 20 seconds of elapsed time.
+After five minutes below 80 mA unplugged it can correct by 0.1 point.
+Charger DONE above 4.3 V anchors full. At or below 3.3 V while discharging,
+the low-voltage indication takes priority. Before a valid snapshot the old
+voltage table remains available. Later snapshot errors hold capacity and
+suppress charge_counter until recovery.
+
+This is an independent subset of the vendor algorithm. No Android daemon,
+RTC writes, learned capacity or persistent UI SOC. Boot under load can bias
+the initial estimate. See [research notes](BATTERY_SOC_RESEARCH.md).
+
+## Automatic full-charge recording
+
+The Debian overlay enables `beryl-battery-log.timer`. It starts a read-only
+oneshot 30 seconds after boot, then roughly once per minute while awake.
+It requires neither SSH nor a USB data connection. There is no wake alarm.
+The timer records the standard power_supply uevent to UTC daily CSV files
+in `/var/lib/beryl-battery/` and keeps the most recent 60 daily files.
+
+Kernel #111 applies the full reference during sampling when online, DONE
+and at least 4.30 V with valid gauge data. Leave charging enabled and wait
+for the chip to terminate. A displayed 100% alone is insufficient.
+The first qualifying sample the timer observes in a full interval writes
+`last-full` atomically with UTC time, boot ID, voltage and counter. A brief
+DONE between samples can be missed by the logger. Compare the timestamp
+with the current session before using it. Only compare CAR values within
+one boot and across uninterrupted counter operation.
+
+```bash
+systemctl list-timers beryl-battery-log.timer
+tail -n 3 /var/lib/beryl-battery/$(date -u +%F).csv
+cat /var/lib/beryl-battery/last-full
+```
+
+The service never writes charger settings or restores SOC from disk.
+A full reference corrects the current boot's estimate. It cannot measure
+usable capacity or battery aging on its own.
 
 ## Verify
 
 ```bash
-cat /sys/class/power_supply/battery/{status,capacity,voltage_now,current_now,temp}
+cat /sys/class/power_supply/battery/{status,capacity,charge_counter,voltage_now,current_now,temp}
 lsmod | grep mt6375          # must be empty: the driver is built in
 # stop charging
 echo 0 > /sys/devices/platform/mt6375-battery/charge_enable

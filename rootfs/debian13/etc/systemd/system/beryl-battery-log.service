@@ -1,0 +1,15 @@
+[Unit]
+Description=Record beryl battery readings and full-charge references
+ConditionPathExists=/sys/class/power_supply/battery/uevent
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/beryl-battery-log
+StateDirectory=beryl-battery
+StateDirectoryMode=0750
+UMask=0027
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+PrivateDevices=yes

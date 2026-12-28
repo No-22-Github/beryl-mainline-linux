@@ -1,4 +1,4 @@
-# beryl 功能状态（2026-12-27）
+# beryl 功能状态（2026-12-28）
 
 > 基线：mainline Linux `7.4.0-rc6` + Debian 13 (Trixie) ARM64。
 > 本文件记录**在真机上验证过**的能力；`docs/ROADMAP.md` 是后续计划，
@@ -30,6 +30,7 @@ LK handover + `simpledrm` 仍是回退路径。
 | cpufreq | ✅ | `policy0`（A55）500 MHz–2.0 GHz，`policy6`（A78）500 MHz–2.2 GHz；`schedutil` 默认，`performance` 可切换；LUT 按板级上限裁剪 |
 | 电源域 (scpsys) | ✅ | `mtk-pm-domains` 注册 DISP/MM_INFRA/MFG1/MFG2；CONN/UFS 不被 gate |
 | 温度传感器 (LVTS) | ✅ | 22 个 thermal zone，`cpu_big1`/`cpu_little1`/`gpu1` 等可读；调试用 `CONFIG_MTK_LVTS_THERMAL_DEBUGFS=y` |
+| 电池电量 | 🚧 | #111 已实测 MT6375 硬件库仑计、充放电方向与短时负载变化，绝对精度待标定。见 [电池驱动](MT6375_BATTERY.md) |
 | 电源 / 音量键 | ✅ | VOL-DOWN 走 AP `mtk-kpd`；VOL-UP / POWER 走 PMIC `mt6363_keys` 模块（25 ms 轮询）；`evtest` 可见 `KEY_VOLUMEUP`/`KEY_VOLUMEDOWN`/`KEY_POWER` |
 | 触摸屏 | ✅ | FocalTech FT3519T，I2C0 `0x38`，chip id `0x5452`，MT-B 10 槽；`/dev/input/event2`；原生控制器坐标（无软件校准）；重启后无需服务/重新绑定 |
 | USB CDC-ECM / SSH | ✅ | `usb0` = `172.16.42.1/24`，`ssh root@172.16.42.1` 稳定 |
@@ -130,11 +131,12 @@ PPS 通过 mainline `drm_dsc_pps_payload_pack()` 生成，与 vendor 89 字节
 
 ### 5.1 内核
 
-- `kernel/patches/0001`–`0048` 是当前工作系列，`scripts/prepare_kernel_tree.sh`
+- `kernel/patches/0001`–`0049` 是当前工作系列，`scripts/prepare_kernel_tree.sh`
   会按文件名顺序全部应用（glob 顺序即应用顺序）。
   `0026`–`0039` 是 KMS（mmsys/mutex/OVL0/RDMA0/DSC/DSI cold-init、
   panel 全初始化时序、DCS debugfs、DSC encoder/PPS）。
   `0048` 限定 LK framebuffer 预留与 UFS 黑名单例外的生效范围（#110 已验证）。
+  `0049` 以原厂 25°C 曲线初始化并跟踪 MT6375 库仑计（#111 已启动，绝对精度待验证）。
   `0040`、`0044`、`0047` 涉及 MT6375 共享锁及电源状态上报，
   `0041`–`0043`、`0045`–`0046` 调整显示同步、面板时序及关屏流程。
 - `kernel/configs/mt6855_beryl_defconfig` 已从 base 重置，只打开验证过的
@@ -220,7 +222,7 @@ prebuilt/vendor_boot-mainline.img # 原厂 vendor_boot（recovery 用）
 ### 6.1 构建
 
 ```sh
-scripts/prepare_kernel_tree.sh   # 一次性：base + 0001–0048 + DTS
+scripts/prepare_kernel_tree.sh   # 一次性：base + 0001–0049 + DTS
 scripts/build_kernel.sh          # Image -> prebuilt/boot-mainline.img
 scripts/build_initramfs.sh       # -> prebuilt/init_boot-linux.img
 scripts/build_beryl_pmif.sh

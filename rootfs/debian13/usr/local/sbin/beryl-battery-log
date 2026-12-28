@@ -1,0 +1,55 @@
+#!/usr/bin/python3 -I
+"""Record power_supply data. Kernel patch 0049 owns SOC correction."""
+import csv
+import os
+import time
+from pathlib import Path
+
+
+def sample(state, uevent, boot, uptime, timestamp):
+    props = {}
+    for line in uevent.splitlines():
+        key, _, value = line.partition("=")
+        props[key.removeprefix("POWER_SUPPLY_")] = value
+
+    counter = props.get("CHARGE_COUNTER", "")
+    row = dict(utc=timestamp, boot_id=boot, uptime_s=uptime,
+               status=props["STATUS"], online=int(props["ONLINE"]),
+               voltage_uv=int(props["VOLTAGE_NOW"]),
+               current_ua=int(props["CURRENT_NOW"]),
+               charge_counter_uah=int(counter) if counter else "",
+               capacity_pct=int(props["CAPACITY"]), die_temp_decic=int(props["TEMP"]))
+    path = state / (timestamp[:10] + ".csv")
+    new = not path.exists() or not path.stat().st_size
+    with path.open("a", newline="") as f:
+        writer = csv.DictWriter(f, row, lineterminator="\n")
+        if new:
+            writer.writeheader()
+        writer.writerow(row)
+
+    # Mirror the kernel's DONE and voltage gate. UI rounding can reach
+    # 100% before DONE, and can lag behind it after a correction.
+    full = (row["online"] == 1 and row["status"] == "Full" and
+            row["voltage_uv"] >= 4300000 and counter != "")
+    marker = state / "full-active"
+    if full and (not marker.exists() or marker.read_text() != boot):
+        tmp = state / "last-full.tmp"
+        tmp.write_text("".join(f"{k}={v}\n" for k, v in row.items()))
+        tmp.replace(state / "last-full")
+        marker.write_text(boot)
+        print(f"Full reference observed: {row['voltage_uv']} uV, CAR {counter} uAh")
+    elif not full and (not row["online"] or row["status"] != "Full"):
+        marker.unlink(missing_ok=True)
+
+    if new:
+        for old in sorted(state.glob("????-??-??.csv"))[:-60]:
+            if old != path:
+                old.unlink()
+
+
+if __name__ == "__main__":
+    sample(Path(os.environ["STATE_DIRECTORY"]),
+           Path("/sys/class/power_supply/battery/uevent").read_text(),
+           Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+           Path("/proc/uptime").read_text().split()[0],
+           time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))

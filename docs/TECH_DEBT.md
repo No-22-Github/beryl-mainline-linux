@@ -116,6 +116,7 @@
 | 🔴 不要强制开 DISP/DSI gate | `kernel/patches/wip/0003-...-enable-disp-gates.patch`（仅参考，不应用） | 曾为背光尝试直接开 gate | 会把 LK 的 live DSI 画面打成绿色条纹，甚至硬挂；KMS/DSC 不需要手动开 gate | 保持 DTS/驱动正常上电；不要用于生产 |
 | 🟡 [Pulsar 完整停流](BERYL_SCREEN_RESET.md) | 0046 记录 DSC bridge 已停止上游，直接写寄存器完成 plane disable | 扫描停止后没有下一次 OVL IRQ | 仅覆盖非 CMDQ 的停流路径，DISP 固定时钟和电源域仍保留 | 真实时钟、域驱动及统一的桥接器与 CRTC 关停顺序验证后移除板级依赖 |
 | 🟡 息屏 Wi-Fi 节电 | `beryl-wifi-screen.service` 每秒检查 DRM DPMS 和 bl_power | 现有驱动无可靠状态变更通知，Gen4m 默认不省电 | 息屏网络延迟上升，AP 兼容性待长期验证 | 有稳定的系统电源事件和 NetworkManager 原生联动后替换轮询 |
+| 🟡 MT6375 电量估算 | 0049，mt6375_beryl.c | 以本机电池 ID 0 的 25°C 曲线初始化，按 CAR 差值积分，避免插拔跳变 | 冷启动负载、温度、老化会影响绝对值，读失败时可能停留在旧值 | 接入电芯 NTC、按 ID 和温度选表、校验持久化锚点，并以完整充放电周期验证 |
 | 🟡 MT6375 输入功率观测 | 0047，battery/device/input_power_uw | 利用同一批 CHGVIN 和 IBUS 读数比较 USB 供电时的息屏方案 | 充电负载和转换损耗计入，无法代表电池待机 | 接入标准 IIO/hwmon 和独立功率计校验后替换 |
 | 🟢 软件关屏兜底 | `rootfs/debian13/usr/local/sbin/beryl-screen` | 背光可用后首选 `bl_power`；软件黑屏仍保留 | 不是面板断电 | 保持 |
 | 🟡 横屏由 Orbital 自己旋转场景 | Orbital 仓库 `qml/Main.qml`（`contentItem`）+ `src/main.cpp`（`display/orientation`）+ `beryl-screen orbital landscape` | Qt 6.8 linuxfb 没有 rotation 参数；交换 `contentItem` 尺寸并旋转 90°，Overlay/Popup 随之旋转；横屏侧栏改为场景内自绘面板（标准 Drawer 是 Popup，坐标不能正确映射） | 依赖 Qt Quick 根 item 的尺寸/变换内部行为；窗口 resize 后必须重新应用；布局宽度要用 `sceneWidth`；Popup 位置要经过 `sceneToWindow()` 映射 | Qt linuxfb 原生 rotation、eglfs/KMS（带 plane rotation）或 Wayland 合成器 |

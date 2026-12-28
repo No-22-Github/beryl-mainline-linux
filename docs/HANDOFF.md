@@ -1,9 +1,23 @@
 # 交接：beryl KMS/DSC 现状（2026-12-12）
 
-> 仓库更新：补丁已到 `0048`。下文的 `#102` 和 `0001–0040` 是当时的真机记录。
+> 仓库更新：补丁已到 `0049`。下文的 `#102` 和 `0001–0040` 是当时的真机记录。
 > 最新功能见 [STATUS](STATUS.md)，GPU 依赖见 [DENIAL_GPU](DENIAL_GPU.md)。
 > rootfs 模块按 [清单](../rootfs/debian13/install_modules.sh) 安装。
 > 手动显示恢复工具移至 `tools/diagnostics/`，构建时设置 `INCLUDE_DIAGNOSTICS=1` 可装回原路径。
+
+## #111 电量计（2026-12-28）
+
+仅更新 `boot_a`，回读镜像长度范围的 SHA-256 与构建产物一致。启动日志
+`GM30 profile=1 tracking=1 CAR=-12027663 SOC=70`，4133 mV、287 mA。
+原厂 battery0 的 25°C 曲线替换了开机时的通用电压表。正常运行按 CAR 差值
+更新，`charge_counter` 是带符号的累计 µAh，不能直接当成剩余电量。
+
+停充约 20 秒后已恢复 `charge_enable=1`。USB 在线时增加约 17 秒 CPU 负载，
+累计读数由 −1030366 降至 −1031169 µAh，卸载后再次回升。停充、恢复和负载
+测试期间测得 4073–4125 mV，按旧表回放为 80–87%，新驱动保持 70%。
+这组数据验证了短时抗跳变，尚缺完整充放电和跨重启精度验证。
+详见 [MT6375](MT6375_BATTERY.md)。系统 running，无失败单元，USB、Wi-Fi、
+RTC、15 s 看门狗、zram、Docker 和 KMS 连接状态正常。
 
 ## #110 实机更新（2026-12-27）
 
