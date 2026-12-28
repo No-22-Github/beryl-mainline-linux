@@ -116,6 +116,7 @@
 | 🔴 不要强制开 DISP/DSI gate | `kernel/patches/wip/0003-...-enable-disp-gates.patch`（仅参考，不应用） | 曾为背光尝试直接开 gate | 会把 LK 的 live DSI 画面打成绿色条纹，甚至硬挂；KMS/DSC 不需要手动开 gate | 保持 DTS/驱动正常上电；不要用于生产 |
 | 🟡 [Pulsar 完整停流](BERYL_SCREEN_RESET.md) | 0046 记录 DSC bridge 已停止上游，直接写寄存器完成 plane disable | 扫描停止后没有下一次 OVL IRQ | 仅覆盖非 CMDQ 的停流路径，DISP 固定时钟和电源域仍保留 | 真实时钟、域驱动及统一的桥接器与 CRTC 关停顺序验证后移除板级依赖 |
 | 🟡 息屏 Wi-Fi 节电 | `beryl-wifi-screen.service` 每秒检查 DRM DPMS 和 bl_power | 现有驱动无可靠状态变更通知，Gen4m 默认不省电 | 息屏网络延迟上升，AP 兼容性待长期验证 | 有稳定的系统电源事件和 NetworkManager 原生联动后替换轮询 |
+| 🟡 MT6375 满充参考 | 0050，mt6375_beryl.c | 实机 TE 关闭，EOC 下按实际 CV 和两分钟电流确认当前上限 | 仅校准显示，不能证明硬件已终止或达到标称容量，温度和负载会影响结果 | 接入电芯 NTC、充电管理及终止事件，实测不同电源和温区后替代软件推断 |
 | 🟡 MT6375 电量估算 | 0049，mt6375_beryl.c | 以本机电池 ID 0 的 25°C 曲线初始化，按 CAR 差值积分，避免插拔跳变 | 冷启动负载、温度、老化会影响绝对值，读失败时可能停留在旧值 | 接入电芯 NTC、按 ID 和温度选表、校验持久化锚点，并以完整充放电周期验证 |
 | 🟡 MT6375 输入功率观测 | 0047，battery/device/input_power_uw | 利用同一批 CHGVIN 和 IBUS 读数比较 USB 供电时的息屏方案 | 充电负载和转换损耗计入，无法代表电池待机 | 接入标准 IIO/hwmon 和独立功率计校验后替换 |
 | 🟢 软件关屏兜底 | `rootfs/debian13/usr/local/sbin/beryl-screen` | 背光可用后首选 `bl_power`；软件黑屏仍保留 | 不是面板断电 | 保持 |

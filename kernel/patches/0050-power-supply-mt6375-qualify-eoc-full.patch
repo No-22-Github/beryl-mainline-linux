@@ -1,0 +1,166 @@
+--- a/drivers/power/supply/mt6375_beryl.c
++++ b/drivers/power/supply/mt6375_beryl.c
+@@ -30,6 +30,9 @@
+ 
+ #define PMU_DEV_INFO		0x00
+ #define PMU_CHG_TOP1		0x20
++#define PMU_CHG_VCHG		0x25
++#define PMU_CHG_EOC		0x28
++#define CHG_EOC_TE		BIT(1)
+ #define PMU_CHG_STAT		0x34
+ #define PMU_ADC_CFG3		0xa6
+ #define PMU_ADC_CH1RPTH		0xaa
+@@ -70,6 +73,10 @@
+ 	u32 curve[100][4], car;
+ 	int remaining, fraction, pct;
+ 	s64 stamp, rest, ui_stamp;
++	int status, eoc_cv, window_cv;
++	s64 window_start;
++	u32 window_car;
++	bool soft_full;
+ };
+ 
+ static struct mt6375_batt *g_batt;
+@@ -170,8 +177,10 @@
+  */
+ static int mt6375_charge_status(struct mt6375_batt *b, bool online)
+ {
+-	u8 stat, top1;
++	u8 stat, top1, cv, eoc;
+ 	int ret;
++
++	b->eoc_cv = 0;
+ 
+ 	if (!online)
+ 		return POWER_SUPPLY_STATUS_DISCHARGING;
+@@ -181,6 +190,13 @@
+ 	ret = mt6375_pmu_read_locked(b->adap, PMU_CHG_STAT, &stat, 1);
+ 	if (!ret)
+ 		ret = mt6375_pmu_read_locked(b->adap, PMU_CHG_TOP1, &top1, 1);
++	/* Only qualify EOC on a charger running without termination. */
++	if (!ret && (stat & CHG_STAT_IC_STAT) == MT6375_CHG_EOC &&
++	    (top1 & CHG_TOP1_EN) &&
++	    !mt6375_pmu_read_locked(b->adap, PMU_CHG_EOC, &eoc, 1) &&
++	    !(eoc & CHG_EOC_TE) &&
++	    !mt6375_pmu_read_locked(b->adap, PMU_CHG_VCHG, &cv, 1))
++		b->eoc_cv = 3900 + (cv & GENMASK(6, 0)) * 10;
+ 	mt6375_pmu_unlock_bus();
+ 	if (ret)
+ 		return POWER_SUPPLY_STATUS_UNKNOWN;
+@@ -332,6 +348,45 @@
+ 
+ #define FG_FULL_UAH 5122000
+ 
++/*
++ * LK can leave TE clear at 4350 mV. In that case EOC may persist for
++ * hours. Qualify a reference at the configured limit without changing
++ * charger policy. Require both instantaneous and integrated taper.
++ */
++static bool fg_eoc_full(struct mt6375_batt *b, int mv, int ma, u32 car, s64 now)
++{
++	s64 elapsed, uah;
++
++	if (!b->input_valid || b->eoc_cv < 4300 || b->eoc_cv > 4530 ||
++	    mv < 4300 || abs(mv - b->eoc_cv) > 25 || abs(ma) > 80) {
++		b->window_cv = 0;
++		return false;
++	}
++
++	if (b->window_cv != b->eoc_cv || now - b->stamp > 45) {
++		b->window_cv = b->eoc_cv;
++		b->window_start = now;
++		b->window_car = car;
++		return false;
++	}
++
++	elapsed = now - b->window_start;
++	if (elapsed < 120)
++		return b->soft_full;
++
++	/* Signed CAR in uAh. Require |mean current| <= 40 mA. */
++	uah = div_s64((s64)(s32)(car - b->window_car) * 8585, 100000);
++	b->window_start = now;
++	b->window_car = car;
++	if (abs(uah) * 3600 > 40000 * elapsed)
++		return false;
++
++	if (!b->soft_full)
++		pr_info("mt6375: EOC full at CV=%d mV, VBAT=%d mV, %lld uAh in %lld s\n",
++			b->eoc_cv, mv, uah, elapsed);
++	return true;
++}
++
+ static void fg_update(struct mt6375_batt *b, int mv)
+ {
+ 	s64 now = ktime_get_boottime_seconds(), delta, dt;
+@@ -339,8 +394,11 @@
+ 	u32 car;
+ 
+ 	b->sample_ok = false;
+-	if (!b->profile || mv < 2500 || mv > 4700 || bm_sample(b, &car, &ma))
++	if (!b->profile || mv < 2500 || mv > 4700 || bm_sample(b, &car, &ma)) {
++		b->window_cv = 0;
++		b->soft_full = false;
+ 		return;
++	}
+ 
+ 	b->sample_ok = true;
+ 	b->ibat_ma = ma;
+@@ -362,6 +420,7 @@
+ 			b->fraction = delta % 100000;
+ 		} else {
+ 			b->fraction = 0;
++			b->window_cv = 0;
+ 			pr_warn_ratelimited("mt6375: CAR discontinuity, rebasing\n");
+ 		}
+ 	}
+@@ -373,12 +432,17 @@
+ 		b->remaining += clamp(target - b->remaining, -5122, 5122);
+ 		b->rest = now;
+ 	}
++	b->soft_full = fg_eoc_full(b, mv, ma, car, now);
++	if (b->soft_full)
++		b->status = POWER_SUPPLY_STATUS_FULL;
+ 	if (b->input_valid && b->vbus_mv > 4000 && mv >= 4300 &&
+-	    mt6375_charge_status(b, true) == POWER_SUPPLY_STATUS_FULL)
++	    b->status == POWER_SUPPLY_STATUS_FULL) {
+ 		b->remaining = FG_FULL_UAH;
++		b->fraction = 0;
++	}
+ 
+ 	target = DIV_ROUND_CLOSEST(b->remaining, FG_FULL_UAH / 100);
+-	step = min_t(s64, (now - b->ui_stamp) / 20, 100);
++	step = now - b->ui_stamp >= 20 ? 1 : 0;
+ 	if (step && b->pct != target) {
+ 		b->pct += clamp(target - b->pct, -step, step);
+ 		b->ui_stamp = now;
+@@ -419,6 +483,7 @@
+ 		if (!mt6375_adc_raw(b, ADC_CH_TEMPJC, PMU_ADC_CH1RPTH + (ADC_CH_TEMPJC - 1) * 2, &raw))
+ 			b->temp_c = (int)raw - 56;
+ 	}
++	b->status = mt6375_charge_status(b, b->vbus_mv > 4000);
+ 	fg_update(b, mv);
+ out:
+ 	mutex_unlock(&b->lock);
+@@ -436,7 +501,7 @@
+ 
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_STATUS:
+-		val->intval = mt6375_charge_status(b, online);
++		val->intval = b->status;
+ 		break;
+ 	case POWER_SUPPLY_PROP_PRESENT:
+ 		val->intval = 1;
+@@ -614,10 +679,10 @@
+ 	int ret;
+ 
+ 	if (b->registered) {
+-		int old = b->pct;
++		int old = b->pct, old_status = b->status;
+ 
+ 		mt6375_update(b);
+-		if (old != b->pct)
++		if (old != b->pct || old_status != b->status)
+ 			power_supply_changed(b->psy);
+ 	} else {
+ 		ret = mt6375_register(b);

@@ -1,9 +1,22 @@
 # 交接：beryl KMS/DSC 现状（2026-12-12）
 
-> 仓库更新：补丁已到 `0049`。下文的 `#102` 和 `0001–0040` 是当时的真机记录。
+> 仓库更新：补丁已到 `0050`。下文的 `#102` 和 `0001–0040` 是当时的真机记录。
 > 最新功能见 [STATUS](STATUS.md)，GPU 依赖见 [DENIAL_GPU](DENIAL_GPU.md)。
 > rootfs 模块按 [清单](../rootfs/debian13/install_modules.sh) 安装。
 > 手动显示恢复工具移至 `tools/diagnostics/`，构建时设置 `INCLUDE_DIAGNOSTICS=1` 可装回原路径。
+
+## #112 满充校准（2026-12-28）
+
+刷入 `boot_a` 并回读校验，镜像 SHA-256 为
+`6ab7ed7648435ecfae62f1add580530c8210ee7e41c6f79aa7f9d331a0a556c2`。
+开机估计 90%。PMU 0x25/0x28/0x34 读数为 0x2d/0x20/0x05，
+即目标 4350 mV、TE 关闭、EOC。启动后 130.92 秒日志为
+`EOC full at CV=4350 mV, VBAT=4361 mV, -215 uAh in 120 s`。
+内核据此校准当前充电上限。没有改充电器寄存器配置。
+22:59:32 定时器写入 `last-full`，当时显示 92%，23:02:13 内核
+`capacity` 达到 100%，`status=Full`，4361 mV、7 mA。测试中每 5 秒
+主动读一次，正常更新间隔可能更长。尚未验证完整放电周期或不同适配器。
+详见 [电池驱动](MT6375_BATTERY.md)。
 
 ## #111 电量计（2026-12-28）
 

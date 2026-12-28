@@ -42,7 +42,7 @@ offset 0x34, bits 3:0) and `CHG_EN` under the shared lock, following the
 | Hardware state | Battery status |
 | --- | --- |
 | External power absent or OTG (15) | Discharging |
-| 0–6, including EOC and background charging | Charging if enabled, otherwise Not charging |
+| 0–6, including EOC and background charging | Charging if enabled, otherwise Not charging. See the 0050 exception for EOC below. |
 | DONE (7) | Full |
 | FAULT (8) | Not charging |
 | Reserved state or failed status/enable read | Unknown |
@@ -175,6 +175,38 @@ This is an independent subset of the vendor algorithm. No Android daemon,
 RTC writes, learned capacity or persistent UI SOC. Boot under load can bias
 the initial estimate. See [research notes](BATTERY_SOC_RESEARCH.md).
 
+## Full at the configured limit (0050, kernel #112)
+
+On #111, 491 consecutive minute samples showed Charging. Over the last
+hour VBAT stayed at 4360–4362 mV and CAR gained only 1.53 mAh. The
+charger remained in EOC (5) when checked. PMU 0x25 read 0x2d (4350 mV
+using 3900 + 10 × bits 6:0), 0x28 read 0x20 (TE bit 1 clear, IEOC
+150 mA). Waiting exclusively for DONE left the estimator at 90%.
+
+The vendor DT specifies 4530 mV, 300 mA and te_en for the charger.
+The Xiaomi normal CV table lists 4480/4470/4460/4440 mV by cycle count.
+The actual Android setting depends on the charging mode, thermal policy
+and pack data. The verified fast-charge software path also checks UI SOC,
+voltage and current for multiple passes before disabling charging. The
+stock 25 °C discharge curve's first point is not a charger setting.
+
+* [Charger registers and ranges](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/beryl-u-oss/drivers/power/supply/mt6375-charger.c#L366-L431)
+* [Xiaomi full detection](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/beryl-u-oss/drivers/power/supply/mtk_charger.c#L3149-L3267)
+* [CV selection](https://github.com/MiCode/Xiaomi_Kernel_OpenSource/blob/beryl-u-oss/drivers/power/supply/mtk_basic_charger.c#L83-L103)
+
+Patch 0050 preserves DONE. Its additional software reference requires
+online, charging enabled, EOC, TE clear, a programmed CV of 4300–4530 mV,
+VBAT at least 4300 mV within 25 mV of CV, and absolute BM current at
+most 80 mA. Over at least 120 seconds the absolute net mean current from
+CAR must be at most 40 mA. A gap over 45 seconds, invalid measurement,
+CV change or loss of the qualifying state restarts observation. The
+thresholds are local reporting heuristics. No charger configuration is
+written. Full denotes the operating limit for this session and does not
+prove hardware termination, usable mAh or equivalence to Android runtime.
+
+The display advances at most one point per update at least 20 seconds
+apart during normal tracking. The low-voltage guard remains independent.
+
 ## Automatic full-charge recording
 
 The Debian overlay enables `beryl-battery-log.timer`. It starts a read-only
@@ -183,9 +215,9 @@ It requires neither SSH nor a USB data connection. There is no wake alarm.
 The timer records the standard power_supply uevent to UTC daily CSV files
 in `/var/lib/beryl-battery/` and keeps the most recent 60 daily files.
 
-Kernel #111 applies the full reference during sampling when online, DONE
-and at least 4.30 V with valid gauge data. Leave charging enabled and wait
-for the chip to terminate. A displayed 100% alone is insufficient.
+The logger consumes the kernel Full status with external power, valid
+CAR and at least 4.30 V. This covers DONE and qualified EOC on #112.
+A displayed 100% alone is insufficient.
 The first qualifying sample the timer observes in a full interval writes
 `last-full` atomically with UTC time, boot ID, voltage and counter. A brief
 DONE between samples can be missed by the logger. Compare the timestamp
